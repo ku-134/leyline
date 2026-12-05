@@ -20,7 +20,7 @@ server/
 | --- | --- | --- |
 | 探针 | `GET /api/ping` + 请求头 `X-VoidCloud-Probe: nahida` | 不带这个头一律 404，浏览器翻不到这里有服务 |
 | 握手 | `POST /api/handshake` + 同上请求头 | 返回一次性 `challenge`，180 秒有效 |
-| 验证 | `POST /api/auth` `{"challenge":"...","pass":"世界树"}` | 通过后下发 `vc=<session>` Cookie（7 天） |
+| 验证 | `POST /api/auth` `{"challenge":"...","pass":"世界树"}` | 通过后下发 `vc=<过期时间>.<签名>` Cookie（7 天） |
 | 使用 | 页面 / `/api/*` / `/raw` / `/thumb` | 会话期内正常访问，无票一律 403 |
 
 下载与预览不直接给文件，而是先换一次性直链：
