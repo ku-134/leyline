@@ -5,8 +5,8 @@
 BASE_DIR=$(cd "$(dirname "$0")" && pwd)
 SERVER="$BASE_DIR/cloud_server.py"
 PORT="${CLOUD_PORT:-8080}"
-LOG="${LEYLINE_LOG:-$HOME/cloud_server.log}"
-GUARD_LOG="${LEYLINE_GUARD_LOG:-$HOME/leyline_guard.log}"
+LOG="${LEYLINE_LOG:-/home/cloud_server.log}"
+GUARD_LOG="${LEYLINE_GUARD_LOG:-/home/leyline_guard.log}"
 INTERVAL="${LEYLINE_INTERVAL:-60}"
 URL="http://127.0.0.1:$PORT/api/ping"
 
