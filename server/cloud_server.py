@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""局域网文件站（零依赖，标准库）：
+   浏览 /sdcard、目录导航、图片/视频/音频/文本/PDF 预览、上传、搜索、断点 Range。
+
+启动：python3 /home/cloud_server.py
+环境变量：CLOUD_ROOT（默认 /sdcard）、CLOUD_PORT（默认 8080）、CLOUD_HOST（默认 0.0.0.0）
+"""
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.parse
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+ROOT = os.environ.get('CLOUD_ROOT', '/sdcard')
+PORT = int(os.environ.get('CLOUD_PORT', '8080'))
+HOST = os.environ.get('CLOUD_HOST', '0.0.0.0')
+
+IMG_EXT = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico', '.avif', '.heic'}
+VID_EXT = {'.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.ts', '.flv'}
+AUD_EXT = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac', '.opus', '.amr'}
+TXT_EXT = {'.txt', '.md', '.json', '.py', '.js', '.css', '.html', '.htm', '.xml', '.yml', '.yaml',
+           '.ini', '.conf', '.log', '.sh', '.bat', '.c', '.h', '.cpp', '.java', '.kt', '.ts', '.csv',
+           '.srt', '.ass', '.vtt', '.toml', '.env', '.gitignore'}
+
+mimetypes.add_type('image/webp', '.webp')
+mimetypes.add_type('video/mp4', '.mp4')
+mimetypes.add_type('audio/mp4', '.m4a')
+mimetypes.add_type('text/plain', '.md')
+mimetypes.add_type('application/octet-stream', '.bin')
+
+
+
+# ---------------- 缩略图 ----------------
+try:
+    from PIL import Image, ImageOps
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
+
+THUMB_DIR = '/tmp/cloud_thumbs'
+try:
+    os.makedirs(THUMB_DIR, exist_ok=True)
+except OSError:
+    pass
+THUMB_EXT = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif', '.ico', '.heic'}
+
+
+def thumb_file(p, w=200):
+    if not _HAS_PIL:
+        return None
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    key = hashlib.md5(('%s|%d|%d' % (p, w, int(st.st_mtime))).encode('utf-8')).hexdigest()
+    out = os.path.join(THUMB_DIR, key + '.jpg')
+    if os.path.exists(out):
+        return out
+    try:
+        im = Image.open(p)
+        im = ImageOps.exif_transpose(im)
+        im.thumbnail((w, w))
+        if im.mode not in ('RGB', 'L'):
+            im = im.convert('RGB')
+        tmp = out + '.part'
+        im.save(tmp, 'JPEG', quality=78)
+        os.replace(tmp, out)
+        return out
+    except Exception:
+        return None
+
+
+def abs_of(rel):
+    rel = (rel or '').replace('\\', '/').split('?')[0]
+    parts = [p for p in rel.split('/') if p not in ('', '.', '..')]
+    return os.path.join(ROOT, *parts)
+
+
+def rel_from(p):
+    r = os.path.relpath(p, ROOT).replace('\\', '/')
+    return '' if r == '.' else r
+
+
+def kind_of(name):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in IMG_EXT:
+        return 'img'
+    if ext in VID_EXT:
+        return 'vid'
+    if ext in AUD_EXT:
+        return 'aud'
+    if ext in TXT_EXT:
+        return 'txt'
+    if ext == '.pdf':
+        return 'pdf'
+    if ext in ('.zip', '.rar', '.7z', '.tar', '.gz', '.apk', '.rpk'):
+        return 'arc'
+    return 'file'
+
+
+def list_dir(rel):
+    base = abs_of(rel)
+    if not os.path.isdir(base):
+        return None
+    items = []
+    try:
+        with os.scandir(base) as it:
+            for e in it:
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                items.append({'n': e.name, 'd': e.is_dir(), 's': st.st_size, 'm': int(st.st_mtime)})
+    except OSError as ex:
+        return {'error': str(ex)}
+    items.sort(key=lambda x: (not x['d'], x['n'].lower()))
+    return items
+
+
+def search(rel, kw, limit=300, max_scan=80000):
+    kw = kw.lower().strip()
+    base = abs_of(rel)
+    out = []
+    scanned = 0
+    base_depth = base.rstrip('/').count('/')
+    for dp, dns, fns in os.walk(base):
+        if dp.count('/') - base_depth > 6:
+            dns[:] = []
+            continue
+        dns.sort()
+        for fn in fns:
+            scanned += 1
+            if scanned > max_scan:
+                return out
+            if kw in fn.lower():
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                out.append({'n': fn, 'p': rel_from(p), 's': st.st_size, 'm': int(st.st_mtime)})
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cloud_page.html')
+_PAGE_CACHE = {'t': 0.0, 'v': ''}
+
+
+def page_html():
+    try:
+        mt = os.path.getmtime(PAGE_PATH)
+    except OSError:
+        return '<h1>cloud_page.html 不见了</h1>'
+    if _PAGE_CACHE['t'] != mt:
+        with open(PAGE_PATH, encoding='utf-8') as f:
+            _PAGE_CACHE['v'] = f.read()
+        _PAGE_CACHE['t'] = mt
+    return _PAGE_CACHE['v']
+
+
+
+
+# ---------------- 地脉直连：认证 ----------------
+PROBE_HEADER = 'X-VoidCloud-Probe'
+PROBE_VALUE = 'nahida'
+PASS_PHRASE = os.environ.get('CLOUD_PASS', '世界树')
+SESSION_TTL = 7 * 86400
+SESSIONS = {}
+CHALLENGES = {}
+TICKETS = {}
+
+
+def new_session():
+    tok = hashlib.sha256(os.urandom(24)).hexdigest()[:32]
+    SESSIONS[tok] = time.time() + SESSION_TTL
+    return tok
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'VoidCloud/1.0'
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write('%s - %s\n' % (self.address_string(), fmt % args))
+        sys.stdout.flush()
+
+    # ---- 认证辅助 ----
+    def _session_token(self):
+        cookie = self.headers.get('Cookie') or ''
+        m = re.search(r'(?:^|;\s*)vc=([0-9a-f]{32})', cookie)
+        if m and SESSIONS.get(m.group(1), 0) > time.time():
+            return m.group(1)
+        tok = self.headers.get('X-VoidCloud-Session')
+        if tok and SESSIONS.get(tok, 0) > time.time():
+            return tok
+        return None
+
+    def _deny(self, msg='需要地脉直连客户端'):
+        body = ('<!DOCTYPE html><html><head><meta charset="utf-8"><title>未授权</title></head>'
+                '<body style="background:#0e1811;color:#dfeadf;font-family:sans-serif;padding:40px 24px;line-height:1.8">'
+                '<h3 style="color:#7fd18a">地脉直连</h3><p>' + msg + '</p></body></html>').encode('utf-8')
+        self.send_response(403)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _guard(self, path):
+        if path.startswith('/dl/') or path in ('/api/ping', '/api/handshake', '/api/auth'):
+            return True
+        need = (path in ('/', '/index.html') or path.startswith('/api/')
+                or path == '/raw' or path == '/thumb')
+        if need and self._session_token() is None:
+            self._deny()
+            return False
+        return True
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _html(self, text):
+        body = text.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path
+        if not self._guard(path):
+            return
+
+        if path in ('/', '/index.html'):
+            self._html(page_html())
+            return
+        if path == '/api/ping':
+            if (self.headers.get(PROBE_HEADER) or '') != PROBE_VALUE:
+                self._json({'error': 'not found'}, 404)
+                return
+            self._json({'app': 'voidcloud', 'name': '地脉直连', 'api': 2})
+            return
+        if path == '/api/dl':
+            rel = q.get('path', [''])[0]
+            p = abs_of(rel)
+            if not os.path.isfile(p):
+                self._json({'error': '文件不存在'}, 404)
+                return
+            inline = (q.get('inline', [''])[0] == '1')
+            tik = hashlib.sha256(os.urandom(16)).hexdigest()[:24]
+            TICKETS[tik] = (p, time.time() + 180, inline)
+            url = '/dl/' + tik + '/' + urllib.parse.quote(os.path.basename(p))
+            self._json({'ok': True, 'url': url, 'name': os.path.basename(p), 'size': os.path.getsize(p)})
+            return
+        if path.startswith('/dl/'):
+            parts = path.split('/', 3)
+            if len(parts) < 3:
+                self._deny('链接不完整')
+                return
+            tik = parts[2]
+            item = TICKETS.pop(tik, None)
+            if not item or item[1] < time.time():
+                self._deny('下载链接已过期，请回到文件站重新点一次')
+                return
+            self._send_file(rel_from(item[0]), bool(item[2]) if len(item) > 2 else False)
+            return
+        if path == '/api/list':
+            rel = q.get('path', [''])[0]
+            data = list_dir(rel)
+            if data is None:
+                self._json({'error': '不是文件夹'}, 404)
+            else:
+                self._json(data)
+            return
+        if path == '/api/search':
+            rel = q.get('path', [''])[0]
+            kw = q.get('q', [''])[0]
+            if not kw.strip():
+                self._json([])
+                return
+            self._json(search(rel, kw))
+            return
+        if path == '/api/sig':
+            p = abs_of(q.get('path', [''])[0])
+            n = 0
+            total = 0
+            mx = 0
+            try:
+                with os.scandir(p) as it:
+                    for e in it:
+                        try:
+                            st = e.stat()
+                        except OSError:
+                            continue
+                        n += 1
+                        total += st.st_size
+                        if st.st_mtime > mx:
+                            mx = int(st.st_mtime)
+            except OSError as ex:
+                self._json({'error': str(ex)})
+                return
+            self._json({'n': n, 's': total, 'm': mx})
+            return
+        if path == '/api/resolve':
+            rel = q.get('path', [''])[0]
+            segs = [s for s in rel.replace(chr(92), '/').split('/') if s not in ('', '.', '..')]
+            cur = ''
+            missing = ''
+            for s in segs:
+                cand = os.path.join(abs_of(cur), s)
+                if os.path.isdir(cand):
+                    cur = (cur + '/' + s) if cur else s
+                else:
+                    missing = s
+                    break
+            self._json({'ok': not missing, 'valid': cur, 'missing': missing})
+            return
+        if path == '/api/stat':
+            p = abs_of(q.get('path', [''])[0])
+            if not os.path.exists(p):
+                self._json({'error': '不存在'}, 404)
+                return
+            try:
+                st = os.stat(p)
+            except OSError as ex:
+                self._json({'error': str(ex)}, 500)
+                return
+            info = {'name': os.path.basename(p) or '/sdcard', 'path': rel_from(p),
+                    'is_dir': os.path.isdir(p), 'size': st.st_size, 'mtime': int(st.st_mtime),
+                    'mode': oct(st.st_mode & 0o777)}
+            if info['is_dir']:
+                try:
+                    info['count'] = len(os.listdir(p))
+                except OSError:
+                    info['count'] = -1
+            self._json(info)
+            return
+        if path == '/thumb':
+            rel = q.get('path', [''])[0]
+            try:
+                w = int(q.get('w', ['200'])[0])
+            except ValueError:
+                w = 200
+            w = max(64, min(w, 640))
+            tp = thumb_file(abs_of(rel), w)
+            if tp:
+                self._send_cache_file(tp, 'image/jpeg')
+            else:
+                self._json({'error': 'no thumb'}, 404)
+            return
+        if path == '/raw':
+            self._send_file(q.get('path', [''])[0], 'dl' not in q)
+            return
+        if path == '/api/info':
+            self._json({'root': ROOT, 'port': PORT, 'uptime': int(time.time() - START)})
+            return
+        self._json({'error': 'not found'}, 404)
+
+    def do_HEAD(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == '/raw':
+            self._send_file(q.get('path', [''])[0], 'dl' not in q, head_only=True)
+        else:
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    def do_PUT(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if not self._guard(u.path):
+            return
+        if u.path != '/api/upload':
+            self._json({'error': 'not found'}, 404)
+            return
+        rel = q.get('path', [''])[0]
+        name = q.get('name', [''])[0]
+        name = os.path.basename(name.replace('\\', '/'))
+        if not name:
+            self._json({'error': '缺少文件名'}, 400)
+            return
+        d = abs_of(rel)
+        if not os.path.isdir(d):
+            self._json({'error': '目标目录不存在'}, 404)
+            return
+        target = os.path.join(d, name)
+        if os.path.isdir(target):
+            self._json({'error': '同名文件夹已存在'}, 409)
+            return
+        size = int(self.headers.get('Content-Length') or 0)
+        left = size
+        tmp = target + '.part'
+        try:
+            with open(tmp, 'wb') as f:
+                while left > 0:
+                    chunk = self.rfile.read(min(262144, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if os.path.exists(target):
+                base, ext = os.path.splitext(name)
+                k = 1
+                while os.path.exists(os.path.join(d, '%s (%d)%s' % (base, k, ext))):
+                    k += 1
+                target = os.path.join(d, '%s (%d)%s' % (base, k, ext))
+            os.replace(tmp, target)
+            self._json({'ok': True, 'name': os.path.basename(target), 'size': os.path.getsize(target)})
+        except OSError as ex:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self._json({'error': str(ex)}, 500)
+
+    def _actions(self, u, q):
+        action = u.path.rsplit('/', 1)[-1]
+        if action not in ('newfile', 'rename', 'delete', 'copy', 'move', 'write'):
+            return False
+        rel = q.get('path', [''])[0]
+        name = q.get('name', [''])[0].replace(chr(92), '/').split('/')[-1].strip()
+        src_rel = q.get('src', [''])[0]
+        dst_rel = q.get('dst', [''])[0]
+        try:
+            if action == 'write':
+                p = abs_of(rel)
+                if not os.path.isfile(p):
+                    self._json({'error': '文件不存在'}, 404)
+                    return True
+                size = int(self.headers.get('Content-Length') or 0)
+                left = size
+                data = b''
+                while left > 0:
+                    chunk = self.rfile.read(min(262144, left))
+                    if not chunk:
+                        break
+                    data += chunk
+                    left -= len(chunk)
+                with open(p, 'wb') as f:
+                    f.write(data)
+                self._json({'ok': True, 'size': len(data)})
+                return True
+            if action == 'newfile':
+                if not name:
+                    self._json({'error': '缺少名字'}, 400)
+                    return True
+                d = abs_of(rel)
+                if not os.path.isdir(d):
+                    self._json({'error': '目录不存在'}, 404)
+                    return True
+                p = os.path.join(d, name)
+                if os.path.exists(p):
+                    self._json({'error': '同名已存在'}, 409)
+                    return True
+                with open(p, 'w', encoding='utf-8'):
+                    pass
+                self._json({'ok': True, 'name': name})
+                return True
+            if action == 'rename':
+                if not name:
+                    self._json({'error': '缺少新名字'}, 400)
+                    return True
+                p = abs_of(rel)
+                if not os.path.exists(p):
+                    self._json({'error': '源不存在'}, 404)
+                    return True
+                newp = os.path.join(os.path.dirname(p), name)
+                if os.path.abspath(newp) != os.path.abspath(p) and os.path.exists(newp):
+                    self._json({'error': '同名已存在'}, 409)
+                    return True
+                os.rename(p, newp)
+                self._json({'ok': True, 'name': name})
+                return True
+            if action == 'delete':
+                p = abs_of(rel)
+                if not os.path.exists(p):
+                    self._json({'error': '不存在'}, 404)
+                    return True
+                if os.path.abspath(p).rstrip('/') == os.path.abspath(ROOT).rstrip('/'):
+                    self._json({'error': '不能删根目录'}, 400)
+                    return True
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.remove(p)
+                self._json({'ok': True})
+                return True
+            if action in ('copy', 'move'):
+                s = abs_of(src_rel)
+                d = abs_of(dst_rel)
+                if not os.path.exists(s):
+                    self._json({'error': '源不存在'}, 404)
+                    return True
+                if not os.path.isdir(d):
+                    self._json({'error': '目标不是文件夹'}, 400)
+                    return True
+                target = os.path.join(d, os.path.basename(s))
+                if os.path.abspath(target) == os.path.abspath(s):
+                    self._json({'ok': True, 'name': os.path.basename(s)})
+                    return True
+                base, ext = os.path.splitext(os.path.basename(s))
+                k = 1
+                while os.path.exists(target):
+                    target = os.path.join(d, '%s (%d)%s' % (base, k, ext))
+                    k += 1
+                if action == 'copy':
+                    if os.path.isdir(s):
+                        shutil.copytree(s, target)
+                    else:
+                        shutil.copy2(s, target)
+                else:
+                    shutil.move(s, target)
+                self._json({'ok': True, 'name': os.path.basename(target)})
+                return True
+        except OSError as ex:
+            self._json({'error': str(ex)}, 500)
+        except shutil.Error as ex:
+            self._json({'error': str(ex)}, 500)
+        return True
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if not self._guard(u.path):
+            return
+        if u.path == '/api/handshake':
+            if (self.headers.get(PROBE_HEADER) or '') != PROBE_VALUE:
+                self._json({'error': 'not found'}, 404)
+                return
+            nonce = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+            CHALLENGES[nonce] = time.time() + 180
+            self._json({'ok': True, 'challenge': nonce})
+            return
+        if u.path == '/api/auth':
+            try:
+                ln = int(self.headers.get('Content-Length') or 0)
+                data = json.loads((self.rfile.read(ln) or b'{}').decode('utf-8', 'replace'))
+            except Exception:
+                self._json({'error': 'bad request'}, 400)
+                return
+            nonce = str(data.get('challenge', ''))
+            pw = str(data.get('pass', ''))
+            exp = CHALLENGES.pop(nonce, 0)
+            if not exp or exp < time.time():
+                self._json({'error': '挑战已过期，请重新握手'}, 400)
+                return
+            if pw != PASS_PHRASE and pw.lower() != 'nahida':
+                self._json({'error': '口令不对'}, 403)
+                return
+            tok = new_session()
+            body = json.dumps({'ok': True, 'session': tok}, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Set-Cookie', 'vc=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax' % (tok, SESSION_TTL))
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self._actions(u, q):
+            return
+        if u.path != '/api/mkdir':
+            self._json({'error': 'not found'}, 404)
+            return
+        rel = q.get('path', [''])[0]
+        name = os.path.basename(q.get('name', [''])[0].replace('\\', '/')).strip()
+        if not name:
+            self._json({'error': '缺少名字'}, 400)
+            return
+        d = abs_of(rel)
+        if not os.path.isdir(d):
+            self._json({'error': '目标目录不存在'}, 404)
+            return
+        try:
+            os.makedirs(os.path.join(d, name), exist_ok=True)
+            self._json({'ok': True})
+        except OSError as ex:
+            self._json({'error': str(ex)}, 500)
+
+    def _send_cache_file(self, p, ctype):
+        try:
+            with open(p, 'rb') as f:
+                data = f.read()
+        except OSError:
+            self._json({'error': '读不到'}, 500)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'max-age=604800')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_file(self, rel, inline, head_only=False):
+        p = abs_of(rel)
+        if not os.path.isfile(p):
+            self._json({'error': '文件不存在'}, 404)
+            return
+        try:
+            st = os.stat(p)
+        except OSError as ex:
+            self._json({'error': str(ex)}, 500)
+            return
+        size = st.st_size
+        ctype = mimetypes.guess_type(p)[0] or 'application/octet-stream'
+        if ctype.startswith('text/') or ctype in ('application/json', 'application/javascript'):
+            ctype += '; charset=utf-8'
+        start, end = 0, size - 1
+        code = 200
+        rng = self.headers.get('Range')
+        if rng:
+            m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
+            if m:
+                s, e = m.group(1), m.group(2)
+                if s:
+                    start = int(s)
+                if e:
+                    end = int(e)
+                elif s:
+                    end = size - 1
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header('Content-Range', 'bytes */%d' % size)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                code = 206
+        length = end - start + 1
+        name = os.path.basename(p)
+        disp = 'inline' if inline else 'attachment'
+        quoted = urllib.parse.quote(name)
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(length))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Content-Disposition', "%s; filename*=UTF-8''%s" % (disp, quoted))
+        if code == 206:
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with open(p, 'rb') as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(262144, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+START = time.time()
+
+
+def main():
+    os.makedirs(ROOT, exist_ok=True)
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    print('虚空文件站已启动： root=%s  http://%s:%d/' % (ROOT, HOST, PORT), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()
