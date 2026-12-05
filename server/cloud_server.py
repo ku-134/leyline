@@ -220,10 +220,24 @@ def dl_verify(tok, rel, inline):
     return hmac.compare_digest(sig, dl_sign(rel, exp, inline))
 
 
+def _sess_sig(exp):
+    return hmac.new(SECRET, ('sess|%d' % exp).encode(), hashlib.sha256).hexdigest()[:32]
+
+
 def new_session():
-    tok = hashlib.sha256(os.urandom(24)).hexdigest()[:32]
-    SESSIONS[tok] = time.time() + SESSION_TTL
-    return tok
+    exp = int(time.time()) + SESSION_TTL
+    return '%d.%s' % (exp, _sess_sig(exp))
+
+
+def session_ok(tok):
+    try:
+        exp_s, sig = tok.split('.', 1)
+        exp = int(exp_s)
+    except Exception:
+        return False
+    if exp <= time.time():
+        return False
+    return hmac.compare_digest(sig, _sess_sig(exp))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -237,11 +251,11 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 认证辅助 ----
     def _session_token(self):
         cookie = self.headers.get('Cookie') or ''
-        m = re.search(r'(?:^|;\s*)vc=([0-9a-f]{32})', cookie)
-        if m and SESSIONS.get(m.group(1), 0) > time.time():
+        m = re.search(r'(?:^|;\s*)vc=([^;]+)', cookie)
+        if m and session_ok(m.group(1)):
             return m.group(1)
         tok = self.headers.get('X-VoidCloud-Session')
-        if tok and SESSIONS.get(tok, 0) > time.time():
+        if tok and session_ok(tok):
             return tok
         return None
 
