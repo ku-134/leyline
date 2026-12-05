@@ -26,7 +26,7 @@ server/
 下载与预览不直接给文件，而是先换一次性直链：
 
 - `GET /api/dl?path=<相对路径>[&inline=1]` → `{"url":"/dl/<ticket>/<文件名>"}`
-- 票据 180 秒过期、用一次即焚；`/dl/` 不校验 Cookie，方便交给外部浏览器（如 Via）下载
+- 票据 6 小时内可重复使用（同一条链接支持多段 Range 与 HEAD），方便大文件续传、视频拖进度；`/dl/` 不校验 Cookie，方便交给外部浏览器（如 Via）下载
 
 口令用环境变量覆盖：`CLOUD_PASS='你的口令' python3 cloud_server.py`
 
