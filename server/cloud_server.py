@@ -7,6 +7,7 @@
 环境变量：CLOUD_ROOT（默认 /sdcard）、CLOUD_PORT（默认 8080）、CLOUD_HOST（默认 0.0.0.0）
 """
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -175,7 +176,48 @@ PASS_PHRASE = os.environ.get('CLOUD_PASS', '世界树')
 SESSION_TTL = 7 * 86400
 SESSIONS = {}
 CHALLENGES = {}
-TICKETS = {}
+DL_TTL = 6 * 3600
+
+
+def _load_secret():
+    p = '/home/.leyline_secret'
+    try:
+        s = open(p).read().strip()
+        if len(s) >= 32:
+            return s
+    except OSError:
+        pass
+    s = hashlib.sha256(os.urandom(32)).hexdigest()
+    try:
+        with open(p, 'w') as f:
+            f.write(s)
+    except OSError:
+        pass
+    return s
+
+
+SECRET = (os.environ.get('CLOUD_SECRET') or _load_secret()).encode()
+
+
+def dl_sign(rel, exp, inline):
+    msg = '%s|%d|%d' % (rel, exp, 1 if inline else 0)
+    return hmac.new(SECRET, msg.encode('utf-8'), hashlib.sha256).hexdigest()[:24]
+
+
+def dl_token(rel, inline):
+    exp = int(time.time()) + DL_TTL
+    return '%d.%s' % (exp, dl_sign(rel, exp, inline)), exp
+
+
+def dl_verify(tok, rel, inline):
+    try:
+        exp_s, sig = tok.split('.', 1)
+        exp = int(exp_s)
+    except Exception:
+        return False
+    if exp < time.time():
+        return False
+    return hmac.compare_digest(sig, dl_sign(rel, exp, inline))
 
 
 def new_session():
@@ -265,13 +307,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'error': '文件不存在'}, 404)
                 return
             inline = (q.get('inline', [''])[0] == '1')
-            tik = hashlib.sha256(os.urandom(16)).hexdigest()[:24]
-            now = time.time()
-            for _k in [k for k, v in TICKETS.items() if v[1] < now][:80]:
-                TICKETS.pop(_k, None)
-            TICKETS[tik] = (p, now + 6 * 3600, inline)
-            url = '/dl/' + tik + '/' + urllib.parse.quote(os.path.basename(p))
-            self._json({'ok': True, 'url': url, 'name': os.path.basename(p), 'size': os.path.getsize(p)})
+            tok, exp = dl_token(rel, inline)
+            url = ('/dl/' + tok + '/' + urllib.parse.quote(os.path.basename(p))
+                   + '?p=' + urllib.parse.quote(rel, safe='')
+                   + ('&i=1' if inline else ''))
+            self._json({'ok': True, 'url': url, 'name': os.path.basename(p),
+                        'size': os.path.getsize(p), 'exp': exp})
             return
         if path.startswith('/dl/'):
             parts = path.split('/', 3)
@@ -279,12 +320,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._deny('链接不完整')
                 return
             tik = parts[2]
-            item = TICKETS.get(tik)
-            if not item or item[1] < time.time():
-                TICKETS.pop(tik, None)
+            rel = q.get('p', [''])[0]
+            inline = (q.get('i', [''])[0] == '1')
+            if not rel or not dl_verify(tik, rel, inline):
                 self._deny('下载链接已过期，请回到文件站重新点一次')
                 return
-            self._send_file(rel_from(item[0]), bool(item[2]) if len(item) > 2 else False)
+            if not os.path.isfile(abs_of(rel)):
+                self._json({'error': '文件不存在'}, 404)
+                return
+            self._send_file(rel, inline)
             return
         if path == '/api/list':
             rel = q.get('path', [''])[0]
@@ -385,13 +429,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(q.get('path', [''])[0], 'dl' not in q, head_only=True)
         elif u.path.startswith('/dl/'):
             parts = u.path.split('/', 3)
-            item = TICKETS.get(parts[2]) if len(parts) >= 3 else None
-            if not item or item[1] < time.time():
+            tok = parts[2] if len(parts) >= 3 else ''
+            rel = q.get('p', [''])[0]
+            inline = (q.get('i', [''])[0] == '1')
+            if not rel or not dl_verify(tok, rel, inline):
                 self.send_response(403)
                 self.send_header('Content-Length', '0')
                 self.end_headers()
                 return
-            self._send_file(rel_from(item[0]), bool(item[2]) if len(item) > 2 else False, head_only=True)
+            self._send_file(rel, inline, head_only=True)
         else:
             self.send_response(200)
             self.send_header('Content-Length', '0')
