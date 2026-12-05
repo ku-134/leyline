@@ -266,7 +266,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             inline = (q.get('inline', [''])[0] == '1')
             tik = hashlib.sha256(os.urandom(16)).hexdigest()[:24]
-            TICKETS[tik] = (p, time.time() + 180, inline)
+            now = time.time()
+            for _k in [k for k, v in TICKETS.items() if v[1] < now][:80]:
+                TICKETS.pop(_k, None)
+            TICKETS[tik] = (p, now + 6 * 3600, inline)
             url = '/dl/' + tik + '/' + urllib.parse.quote(os.path.basename(p))
             self._json({'ok': True, 'url': url, 'name': os.path.basename(p), 'size': os.path.getsize(p)})
             return
@@ -276,8 +279,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._deny('链接不完整')
                 return
             tik = parts[2]
-            item = TICKETS.pop(tik, None)
+            item = TICKETS.get(tik)
             if not item or item[1] < time.time():
+                TICKETS.pop(tik, None)
                 self._deny('下载链接已过期，请回到文件站重新点一次')
                 return
             self._send_file(rel_from(item[0]), bool(item[2]) if len(item) > 2 else False)
@@ -379,6 +383,15 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         if u.path == '/raw':
             self._send_file(q.get('path', [''])[0], 'dl' not in q, head_only=True)
+        elif u.path.startswith('/dl/'):
+            parts = u.path.split('/', 3)
+            item = TICKETS.get(parts[2]) if len(parts) >= 3 else None
+            if not item or item[1] < time.time():
+                self.send_response(403)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            self._send_file(rel_from(item[0]), bool(item[2]) if len(item) > 2 else False, head_only=True)
         else:
             self.send_response(200)
             self.send_header('Content-Length', '0')
