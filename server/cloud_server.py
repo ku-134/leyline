@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -50,6 +51,36 @@ try:
 except OSError:
     pass
 THUMB_EXT = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif', '.ico', '.heic'}
+APK_ICON_LOCK = threading.Semaphore(2)
+
+
+def cleanup_thumbs(max_age=7 * 86400, max_files=4000):
+    """顺手清一下缓存：超过 7 天的删掉，文件数超上限就从最旧的开始删"""
+    try:
+        now = time.time()
+        items = []
+        for f in os.listdir(THUMB_DIR):
+            fp = os.path.join(THUMB_DIR, f)
+            try:
+                mt = os.path.getmtime(fp)
+            except OSError:
+                continue
+            if now - mt > max_age:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+                continue
+            items.append((mt, fp))
+        if len(items) > max_files:
+            items.sort()
+            for _, fp in items[:len(items) - max_files]:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def thumb_file(p, w=200):
@@ -78,17 +109,45 @@ def thumb_file(p, w=200):
 
 
 def apk_icon_file(p, w=160):
-    """从 APK / RPK 里挑一张最像应用图标的 png，缩成小图缓存"""
+    """从 APK / RPK 里挑一张最像应用图标的 png，缩成小图缓存
+    - 结果按 路径+mtime+宽度 缓存，第二次直接读小图，不再解压
+    - 失败也会留标记，同一个包不会反复尝试
+    - 只解一个条目（几十 KB），不会把整包读进内存
+    - 并发最多 2 个，避免一屏 APK 同时解压拖垮 IO
+    """
     if not _HAS_PIL:
         return None
     try:
         st = os.stat(p)
     except OSError:
         return None
+    if st.st_size > 2 * 1024 * 1024 * 1024:
+        return None
     key = hashlib.md5(('apk|%s|%d|%d' % (p, w, int(st.st_mtime))).encode('utf-8')).hexdigest()
     out = os.path.join(THUMB_DIR, key + '.png')
+    miss = out + '.none'
     if os.path.exists(out):
         return out
+    if os.path.exists(miss):
+        return None
+    if not APK_ICON_LOCK.acquire(timeout=8):
+        return None
+    try:
+        if os.path.exists(out):
+            return out
+        icon = _extract_apk_icon(p, w, out)
+        if icon:
+            return icon
+        try:
+            open(miss, 'w').write('x')
+        except OSError:
+            pass
+        return None
+    finally:
+        APK_ICON_LOCK.release()
+
+
+def _extract_apk_icon(p, w, out):
     try:
         import io
         import zipfile
@@ -821,6 +880,7 @@ START = time.time()
 
 def main():
     os.makedirs(ROOT, exist_ok=True)
+    cleanup_thumbs()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     print('虚空文件站已启动： root=%s  http://%s:%d/' % (ROOT, HOST, PORT), flush=True)
