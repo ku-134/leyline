@@ -54,6 +54,68 @@ THUMB_EXT = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif', '.ico', 
 APK_ICON_LOCK = threading.Semaphore(2)
 
 
+ZIP_DIR = os.path.join(ROOT, '.leyline_tmp')
+
+
+def cleanup_zips(max_age=2 * 3600):
+    try:
+        now = time.time()
+        for f in os.listdir(ZIP_DIR):
+            fp = os.path.join(ZIP_DIR, f)
+            try:
+                mt = os.path.getmtime(fp)
+            except OSError:
+                continue
+            if now - mt > max_age:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def make_zip(paths):
+    """把选中的文件/文件夹打一个 zip（只打包不压缩，速度优先）"""
+    import zipfile
+    cleanup_zips()
+    try:
+        os.makedirs(ZIP_DIR, exist_ok=True)
+    except OSError:
+        pass
+    tok = hashlib.sha256(os.urandom(9)).hexdigest()[:12]
+    dlname = '地脉选中_%s.zip' % tok
+    out = os.path.join(ZIP_DIR, dlname)
+    used = set()
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED) as z:
+        for rel in paths:
+            p = abs_of(rel)
+            if not os.path.exists(p):
+                continue
+            base = os.path.basename(p.rstrip('/')) or 'item'
+            name = base
+            k = 1
+            while name in used:
+                name = '%s(%d)' % (base, k)
+                k += 1
+            used.add(name)
+            if os.path.isdir(p):
+                for root, _dirs, files in os.walk(p):
+                    for f in files:
+                        fp = os.path.join(root, f)
+                        arc = name + '/' + os.path.relpath(fp, p).replace(os.sep, '/')
+                        try:
+                            z.write(fp, arc)
+                        except OSError:
+                            pass
+            else:
+                try:
+                    z.write(p, name)
+                except OSError:
+                    pass
+    return out, dlname, tok
+
+
 def cleanup_thumbs(max_age=7 * 86400, max_files=4000):
     """顺手清一下缓存：超过 7 天的删掉，文件数超上限就从最旧的开始删"""
     try:
@@ -147,6 +209,71 @@ def apk_icon_file(p, w=160):
         APK_ICON_LOCK.release()
 
 
+_BAD_ICON_WORDS = ('bg_', '_bg', 'background', 'splash', 'screen', 'screenshot',
+                   'preview', 'banner', 'watermark', 'cover', 'advert', 'placeholder',
+                   'notification', 'statusbar', 'toolbar')
+
+AAPT_BIN = '/opt/android-sdk/build-tools/34.0.0/aapt'
+QEMU_BIN = '/usr/bin/qemu-x86_64-static'
+
+
+def _aapt_icon_entries(p):
+    """用 aapt dump badging 读 manifest 里声明的图标路径
+    资源名被混淆过的包（res/9w.png 这种）靠这条路才找得准
+    """
+    try:
+        import subprocess
+        if not (os.path.exists(AAPT_BIN) and os.path.exists(QEMU_BIN)):
+            return []
+        r = subprocess.run([QEMU_BIN, AAPT_BIN, 'dump', 'badging', p],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
+        out = r.stdout.decode('utf-8', 'replace')
+    except Exception:
+        return []
+    cands = []
+    for line in out.splitlines():
+        if not line.startswith('application-icon-'):
+            continue
+        try:
+            dpi = int(line.split('-')[-1].split(':')[0])
+        except ValueError:
+            dpi = 0
+        seg = line.split("'")
+        if len(seg) < 3 or not seg[1]:
+            continue
+        cands.append((dpi, seg[1].lstrip('/')))
+    cands.sort(reverse=True)
+    return [c[1] for c in cands]
+
+
+def _xml_icon_refs(z, xmlname):
+    """自适应图标的 android:icon 指向一个 xml，里面用名字引用前景图
+    直接在二进制 xml 里捞 launcher/ic_ 之类的名字，再回 zip 里找对应图片
+    """
+    try:
+        raw = z.read(xmlname)
+    except Exception:
+        return []
+    txt = (raw.decode('utf-16-le', 'ignore') + ' '
+           + raw.decode('latin-1', 'ignore')).lower()
+    pats = set(re.findall(r'[a-z0-9_]{3,40}', txt))
+    pats = set(p for p in pats if 'launcher' in p or 'foreground' in p or p.startswith('ic_'))
+    if not pats:
+        return []
+    out = []
+    for n in z.namelist():
+        ln = n.lower()
+        if not ln.endswith(('.png', '.webp')):
+            continue
+        base = ln.rsplit('/', 1)[-1].rsplit('.', 1)[0]
+        for w in pats:
+            if w in base or base in w:
+                out.append(n)
+                break
+    out.sort(key=lambda n: 0 if 'foreground' in n.lower() else 1)
+    return out[:8]
+
+
 def _extract_apk_icon(p, w, out):
     try:
         import io
@@ -154,38 +281,58 @@ def _extract_apk_icon(p, w, out):
         best = None
         best_score = -1
         with zipfile.ZipFile(p) as z:
-            for n in z.namelist():
-                low = n.lower()
-                if not low.endswith('.png') or '/res/' not in ('/' + low):
+            cands = []
+            for info in z.infolist():
+                low = info.filename.lower()
+                if not low.startswith('res/') or not low.endswith(('.png', '.webp')):
+                    continue
+                if any(bad in low for bad in _BAD_ICON_WORDS):
                     continue
                 base = low.rsplit('/', 1)[-1]
-                if ('launcher' not in base and 'app_icon' not in base
-                        and 'appicon' not in base and not base.startswith('ic_')
-                        and base not in ('icon.png', 'ic.png')):
+                if ('launcher' in base or 'app_icon' in base or 'appicon' in base
+                        or base in ('icon.png', 'ic.png', 'app_icon.png')):
+                    rank = 3
+                elif base.startswith('ic_') and ('/mipmap' in low or 'drawable' in low):
+                    rank = 2
+                else:
                     continue
-                score = 0
-                for tag, s in (('xxxhdpi', 90), ('xxhdpi', 80), ('xhdpi', 70),
-                               ('hdpi', 55), ('mdpi', 40), ('ldpi', 20)):
-                    if tag in low:
-                        score = s
-                        break
-                if score > best_score:
-                    best, best_score = n, score
+                cands.append((rank, info.file_size, info.filename))
+            cands.sort(key=lambda x: (-x[0], -x[1]))
+            best = None
+            for _rank, _sz, n in cands[:10]:
+                try:
+                    probe = Image.open(io.BytesIO(z.read(n)))
+                    wd, ht = probe.size
+                except Exception:
+                    continue
+                # 图标基本是方的；UI 素材/截图是长方形，直接排除
+                if wd >= 48 and ht >= 48 and abs(wd - ht) <= max(wd, ht) * 0.2:
+                    best = n
+                    break
             if best is None:
-                cand = []
-                for info in z.infolist():
-                    low = info.filename.lower()
-                    if low.startswith('res/') and low.endswith('.png') and info.file_size > 200:
-                        cand.append((info.file_size, info.filename))
-                cand.sort(reverse=True)
-                for _, n in cand[:6]:
+                for n in _aapt_icon_entries(p)[:4]:
                     try:
                         probe = Image.open(io.BytesIO(z.read(n)))
                         wd, ht = probe.size
                     except Exception:
                         continue
-                    if wd >= 32 and ht >= 32 and abs(wd - ht) <= max(wd, ht) * 0.4:
+                    if wd >= 48 and ht >= 48:
                         best = n
+                        break
+            if best is None:
+                for n in _aapt_icon_entries(p)[:2]:
+                    if not n.lower().endswith('.xml'):
+                        continue
+                    for nn in _xml_icon_refs(z, n):
+                        try:
+                            probe = Image.open(io.BytesIO(z.read(nn)))
+                            wd, ht = probe.size
+                        except Exception:
+                            continue
+                        if wd >= 48 and ht >= 48 and abs(wd - ht) <= max(wd, ht) * 0.2:
+                            best = nn
+                            break
+                    if best:
                         break
             if best is None:
                 return None
@@ -236,6 +383,8 @@ def list_dir(rel):
     try:
         with os.scandir(base) as it:
             for e in it:
+                if e.name == '.leyline_tmp':
+                    continue
                 try:
                     st = e.stat()
                 except OSError:
@@ -394,7 +543,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _guard(self, path):
-        if path.startswith('/dl/') or path in ('/api/ping', '/api/handshake', '/api/auth'):
+        if (path.startswith('/dl/') or path.startswith('/dlz/')
+                or path in ('/api/ping', '/api/handshake', '/api/auth')):
             return True
         need = (path in ('/', '/index.html') or path.startswith('/api/')
                 or path == '/raw' or path == '/thumb')
@@ -450,6 +600,23 @@ class Handler(BaseHTTPRequestHandler):
                    + ('&i=1' if inline else ''))
             self._json({'ok': True, 'url': url, 'name': os.path.basename(p),
                         'size': os.path.getsize(p), 'exp': exp})
+            return
+        if path.startswith('/dlz/'):
+            parts = path.split('/', 3)
+            toksig = parts[2] if len(parts) >= 3 else ''
+            t = q.get('t', [''])[0]
+            exp_s, _dot, sig = toksig.partition('.')
+            try:
+                exp = int(exp_s)
+            except ValueError:
+                exp = 0
+            want = hmac.new(SECRET, ('zip|%s|%d' % (t, exp)).encode(),
+                            hashlib.sha256).hexdigest()[:24]
+            if (not t or not re.match(r'^[0-9a-f]{8,32}$', t) or exp < time.time()
+                    or not hmac.compare_digest(sig, want)):
+                self._deny('下载链接已过期，请回文件站重新打包')
+                return
+            self._send_file('.leyline_tmp/地脉选中_%s.zip' % t, False)
             return
         if path.startswith('/dl/'):
             parts = path.split('/', 3)
@@ -745,6 +912,29 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         if not self._guard(u.path):
             return
+        if u.path == '/api/dlzip':
+            try:
+                ln = int(self.headers.get('Content-Length') or 0)
+                data = json.loads((self.rfile.read(ln) or b'{}').decode('utf-8', 'replace'))
+            except Exception:
+                self._json({'error': 'bad request'}, 400)
+                return
+            paths = [p for p in (data.get('paths') or []) if isinstance(p, str)][:200]
+            if not paths:
+                self._json({'error': '没选东西'}, 400)
+                return
+            try:
+                zp, dlname, tok = make_zip(paths)
+            except Exception as ex:
+                self._json({'error': '打包失败：%s' % ex}, 500)
+                return
+            exp = int(time.time()) + 3600
+            sig = hmac.new(SECRET, ('zip|%s|%d' % (tok, exp)).encode(),
+                           hashlib.sha256).hexdigest()[:24]
+            url = '/dlz/%d.%s/%s?t=%s' % (exp, sig, urllib.parse.quote(dlname), tok)
+            self._json({'ok': True, 'url': url, 'count': len(paths),
+                        'size': os.path.getsize(zp)})
+            return
         if u.path == '/api/handshake':
             if (self.headers.get(PROBE_HEADER) or '') != PROBE_VALUE:
                 self._json({'error': 'not found'}, 404)
@@ -881,6 +1071,7 @@ START = time.time()
 def main():
     os.makedirs(ROOT, exist_ok=True)
     cleanup_thumbs()
+    cleanup_zips()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     print('虚空文件站已启动： root=%s  http://%s:%d/' % (ROOT, HOST, PORT), flush=True)
