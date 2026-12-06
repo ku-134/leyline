@@ -124,6 +124,10 @@
   #bottom.off { display: none; }
   #bottomSel button.hot { color: #9be58a; }
   .row.sel { background: rgba(127,209,138,.16); box-shadow: inset 3px 0 0 var(--accent); }
+  .row { touch-action: pan-y; }
+  #bottomSel button[data-sel="exit"] .px { display: block; font-size: 20px; line-height: 11px; font-weight: 400;
+    color: var(--accent); transform: rotate(45deg); transition: transform .25s ease; }
+  #bottomSel button[data-sel="exit"]:active .px { transform: rotate(90deg); }
   .toast { position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%); z-index: 95; padding: 8px 16px;
            border-radius: 999px; background: rgba(0,0,0,.8); color: #fff; font-size: 12px; display: none; }
   .toast.show { display: block; }
@@ -150,12 +154,11 @@
 </div>
 
 <div id="bottomSel">
-  <button data-sel="exit">✕<span>取消</span></button>
   <button data-sel="all">▣<span>全选</span></button>
-  <button data-sel="copy">⧉<span>复制</span></button>
-  <button data-sel="cut">✂<span>剪切</span></button>
-  <button data-sel="dl">⤓<span>下载</span></button>
-  <button data-sel="props">ⓘ<span>属性</span></button>
+  <button data-sel="invert">⇵<span>反选</span></button>
+  <button data-sel="exit"><b class="px">＋</b><span>退出</span></button>
+  <button data-sel="same">⧉<span>选同类</span></button>
+  <button data-sel="menu">⋯<span>操作</span></button>
 </div>
 
 <div class="sheet" id="sheet"><div class="box" id="sheetBox"></div></div>
@@ -464,7 +467,7 @@
     row.addEventListener('pointermove', function (e) {
       var dx = e.clientX - x0, dy = e.clientY - y0;
       if (Math.abs(dx) > 10 || Math.abs(dy) > 10) cancel();
-      if (!swiped && Math.abs(dx) > 42 && Math.abs(dy) < 26) {
+      if (!swiped && Math.abs(dx) > 36 && Math.abs(dy) < 30) {
         swiped = true;
         suppressUntil = Date.now() + 700;
         swipeSelect(i, full, it);
@@ -479,6 +482,39 @@
       if (it.d) enter(i, full);
       else openFile(full, it.n);
     });
+    var tx0 = 0, ty0 = 0, lx = 0, ly = 0, tswiped = false;
+    row.addEventListener('touchstart', function (e) {
+      if (e.touches.length !== 1) return;
+      tx0 = lx = e.touches[0].clientX;
+      ty0 = ly = e.touches[0].clientY;
+      tswiped = false;
+    }, { passive: true });
+    row.addEventListener('touchmove', function (e) {
+      if (e.touches.length !== 1) return;
+      lx = e.touches[0].clientX;
+      ly = e.touches[0].clientY;
+      var dx = lx - tx0;
+      var dy = ly - ty0;
+      if (!tswiped && Math.abs(dx) > 36 && Math.abs(dy) < 30) {
+        tswiped = true;
+        swiped = true;
+        suppressUntil = Date.now() + 700;
+        if (e.cancelable) e.preventDefault();
+        swipeSelect(i, full, it);
+        try { if (navigator.vibrate) navigator.vibrate(8); } catch (err) {}
+      }
+    }, { passive: false });
+    row.addEventListener('touchend', function (e) {
+      if (tswiped) return;
+      var dx = lx - tx0, dy = ly - ty0;
+      if (Math.abs(dx) > 36 && Math.abs(dy) < 30) {
+        tswiped = true;
+        swiped = true;
+        suppressUntil = Date.now() + 700;
+        swipeSelect(i, full, it);
+        try { if (navigator.vibrate) navigator.vibrate(8); } catch (err) {}
+      }
+    }, { passive: true });
     row.addEventListener('pointercancel', cancel);
     row.addEventListener('contextmenu', function (e) {
       e.preventDefault();
@@ -737,8 +773,8 @@
     var bs = $('bottomSel'), bo = $('bottom');
     if (sel.on) { bs.classList.add('on'); bo.classList.add('off'); }
     else { bs.classList.remove('on'); bo.classList.remove('off'); }
-    var ex = bs.querySelector('[data-sel="props"] span');
-    if (ex) ex.textContent = sel.on ? ('属性·' + n) : '属性';
+    var ex = bs.querySelector('[data-sel="menu"] span');
+    if (ex) ex.textContent = sel.on ? ('操作·' + n) : '操作';
     selPaint();
   }
   function selEnter(i, full, it) {
@@ -788,6 +824,32 @@
     });
     selUI();
     toast('全选 ' + items.length + ' 项');
+  }
+  function selInvert() {
+    var i = sel.pane, items = sorted(panes[i].items), dir = panes[i].dir;
+    var next = {};
+    items.forEach(function (it) {
+      var f = (it.p !== undefined) ? it.p : join(dir, it.n);
+      if (!sel.set[f]) next[f] = { n: it.n, d: it.d, s: it.s, m: it.m };
+    });
+    sel.set = next;
+    if (!Object.keys(sel.set).length) { selExit(); return; }
+    selUI();
+    toast('已反选，剩 ' + Object.keys(sel.set).length + ' 项');
+  }
+  function selSameKind() {
+    var i = sel.pane, items = sorted(panes[i].items), dir = panes[i].dir;
+    var keys = Object.keys(sel.set);
+    if (!keys.length) { toast('先选一个再点选同类'); return; }
+    var ref = sel.set[keys[0]];
+    var refKind = ref.d ? '#dir' : extOf(ref.n);
+    items.forEach(function (it) {
+      var f = (it.p !== undefined) ? it.p : join(dir, it.n);
+      var kind = it.d ? '#dir' : extOf(it.n);
+      if (kind === refKind) sel.set[f] = { n: it.n, d: it.d, s: it.s, m: it.m };
+    });
+    selUI();
+    toast('把所有 ' + (refKind === '#dir' ? '文件夹' : refKind) + ' 都选上了，共 ' + Object.keys(sel.set).length + ' 项');
   }
   function selBatch(kind) {
     var list = selItems();
@@ -970,10 +1032,9 @@
       var a = b.getAttribute('data-sel');
       if (a === 'exit') selExit();
       else if (a === 'all') selSelectAll();
-      else if (a === 'copy') selBatch('copy');
-      else if (a === 'cut') selBatch('move');
-      else if (a === 'dl') selDownload();
-      else if (a === 'props') selProps();
+      else if (a === 'invert') selInvert();
+      else if (a === 'same') selSameKind();
+      else if (a === 'menu') openMultiMenu();
     };
   });
 
