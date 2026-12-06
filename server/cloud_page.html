@@ -330,7 +330,6 @@
 
   // ---------------- 基础 ----------------
   function setActive(i) {
-    if (sel.on && sel.pane !== i) selExit();
     active = i;
     Array.prototype.forEach.call(document.querySelectorAll('.wrap'), function (w, idx) {
       w.classList.toggle('on', idx === i);
@@ -338,6 +337,7 @@
     $('sideLbl').textContent = i === 0 ? '左' : '右';
     $('pathLbl').textContent = '/' + (panes[i].dir || '');
     refreshBottomState();
+    selUI();
   }
   function refreshBottomState() {
     var p = panes[active];
@@ -478,7 +478,7 @@
       cancel();
       if (longFired || swiped || Date.now() < suppressUntil || Date.now() - downAt > 500) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (sel.on) { selToggle(i, full, it); return; }
+      if (sel.on && sel.pane === i) { selToggle(i, full, it); return; }
       if (it.d) enter(i, full);
       else openFile(full, it.n);
     });
@@ -771,10 +771,17 @@
   function selUI() {
     var n = Object.keys(sel.set).length;
     var bs = $('bottomSel'), bo = $('bottom');
-    if (sel.on) { bs.classList.add('on'); bo.classList.add('off'); }
+    var mine = sel.on && active === sel.pane;
+    if (mine) { bs.classList.add('on'); bo.classList.add('off'); }
     else { bs.classList.remove('on'); bo.classList.remove('off'); }
     var ex = bs.querySelector('[data-sel="menu"] span');
     if (ex) ex.textContent = sel.on ? ('操作·' + n) : '操作';
+    var lbl = $('sideLbl');
+    if (lbl) {
+      if (!sel.on) lbl.textContent = (active === 0 ? '左' : '右');
+      else if (sel.pane === active) lbl.textContent = (active === 0 ? '左' : '右') + ' · 已选 ' + n;
+      else lbl.textContent = (active === 0 ? '左' : '右') + ' · 另一栏 ' + n;
+    }
     selPaint();
   }
   function selEnter(i, full, it) {
@@ -792,7 +799,11 @@
     selUI();
   }
   function swipeSelect(i, full, it) {
-    if (!sel.on || sel.pane !== i) { selEnter(i, full, it); return; }
+    if (sel.on && sel.pane !== i) {
+      toast('这一栏已经选了 ' + Object.keys(sel.set).length + ' 项，回去再继续吧');
+      return;
+    }
+    if (!sel.on) { selEnter(i, full, it); return; }
     var idx = selIndexOf(full);
     if (idx < 0) return;
     var a = sel.anchor < 0 ? idx : sel.anchor;
@@ -1053,8 +1064,9 @@
   // ---------------- 自动同步（2 秒一轮） ----------------
   setInterval(function () {
     if ($('sheet').classList.contains('show') || $('modal').classList.contains('show') ||
-        $('dlg').classList.contains('show') || document.hidden || sel.on) return;
+        $('dlg').classList.contains('show') || document.hidden) return;
     for (var i = 0; i < 2; i++) {
+      if (sel.on && sel.pane === i) continue;
       (function (idx) {
         api('/api/sig?path=' + enc(panes[idx].dir)).then(function (s) {
           if (!s || s.error) return;
