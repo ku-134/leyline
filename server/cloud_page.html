@@ -49,16 +49,16 @@
   .sub { font-size: 10px; color: var(--dim); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .empty { color: var(--dim); font-size: 11.5px; text-align: center; padding: 26px 6px; }
 
-  #bottom { position: fixed; bottom: 0; left: 0; right: 0; height: 52px; display: flex; align-items: center;
+  #bottom, #bottomSel { position: fixed; bottom: 0; left: 0; right: 0; height: 52px; display: flex; align-items: center;
             justify-content: space-around; padding: 0 6px; z-index: 30; border-top: 1px solid var(--line);
             background: rgba(14,24,17,.95); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
-  @media (prefers-color-scheme: light) { #bottom { background: rgba(255,255,255,.95); } }
-  #bottom button { flex: 1; max-width: 74px; height: 40px; border: 0; background: transparent; color: inherit;
+  @media (prefers-color-scheme: light) { #bottom, #bottomSel { background: rgba(255,255,255,.95); } }
+  #bottom button, #bottomSel button { flex: 1; max-width: 74px; height: 40px; border: 0; background: transparent; color: inherit;
                    font-size: 17px; display: flex; flex-direction: column; align-items: center; justify-content: center;
                    gap: 1px; font-family: inherit; border-radius: 10px; }
-  #bottom button:active { background: var(--accent2); }
-  #bottom button span { font-size: 9px; color: var(--dim); }
-  #bottom button.off { opacity: .3; }
+  #bottom button:active, #bottomSel button:active { background: var(--accent2); }
+  #bottom button span, #bottomSel button span { font-size: 9px; color: var(--dim); }
+  #bottom button.off, #bottomSel button.off { opacity: .3; }
 
   .sheet { position: fixed; inset: 0; z-index: 60; display: none; align-items: flex-end;
            background: rgba(0,0,0,.45); backdrop-filter: blur(3px); }
@@ -119,6 +119,11 @@
                      font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.6;
                      background: #0b120d; color: #dfeadf; }
 
+  #bottomSel { display: none; }
+  #bottomSel.on { display: flex; }
+  #bottom.off { display: none; }
+  #bottomSel button.hot { color: #9be58a; }
+  .row.sel { background: rgba(127,209,138,.16); box-shadow: inset 3px 0 0 var(--accent); }
   .toast { position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%); z-index: 95; padding: 8px 16px;
            border-radius: 999px; background: rgba(0,0,0,.8); color: #fff; font-size: 12px; display: none; }
   .toast.show { display: block; }
@@ -142,6 +147,15 @@
   <button data-act="new">＋<span>新建</span></button>
   <button data-act="sync">⇄<span>同步</span></button>
   <button data-act="shortcut">⌘<span>快捷</span></button>
+</div>
+
+<div id="bottomSel">
+  <button data-sel="exit">✕<span>取消</span></button>
+  <button data-sel="all">▣<span>全选</span></button>
+  <button data-sel="copy">⧉<span>复制</span></button>
+  <button data-sel="cut">✂<span>剪切</span></button>
+  <button data-sel="dl">⤓<span>下载</span></button>
+  <button data-sel="props">ⓘ<span>属性</span></button>
 </div>
 
 <div class="sheet" id="sheet"><div class="box" id="sheetBox"></div></div>
@@ -190,6 +204,7 @@
   var sortKey = 'name';
   var showThumbs = true;
   try { showThumbs = localStorage.getItem('vc_thumbs') !== '0'; } catch (e) {}
+  var sel = { on: false, set: {}, anchor: -1, pane: 0 };
 
   var COLORS = { folder: '#c6a15b', img: '#6fc47a', vid: '#e08a4f', aud: '#a884e0',
                  arc: '#c9a227', apk: '#3ddc84', doc: '#5f9dd6', txt: '#5f9dd6', other: '#8b9891' };
@@ -312,6 +327,7 @@
 
   // ---------------- 基础 ----------------
   function setActive(i) {
+    if (sel.on && sel.pane !== i) selExit();
     active = i;
     Array.prototype.forEach.call(document.querySelectorAll('.wrap'), function (w, idx) {
       w.classList.toggle('on', idx === i);
@@ -393,6 +409,8 @@
       var kind = kindOf(it.n, it.d);
       var row = document.createElement('div');
       row.className = 'row';
+      row.setAttribute('data-p', full);
+      if (sel.on && sel.pane === i && sel.set[full]) row.className = 'row sel';
       var ic = document.createElement('div');
       ic.className = 'ic';
       ic.innerHTML = svgIcon(kind, it.n);
@@ -427,27 +445,37 @@
 
   var suppressUntil = 0;
   function bindRow(row, i, it, full) {
-    var timer = null, longFired = false, downAt = 0, x0 = 0, y0 = 0;
+    var timer = null, longFired = false, swiped = false, downAt = 0, x0 = 0, y0 = 0;
     function cancel() { if (timer) { clearTimeout(timer); timer = null; } }
     row.addEventListener('pointerdown', function (e) {
       setActive(i);
       longFired = false;
+      swiped = false;
       downAt = Date.now();
       x0 = e.clientX; y0 = e.clientY;
       cancel();
       timer = setTimeout(function () {
         longFired = true;
         suppressUntil = Date.now() + 900;
-        openItemMenu(i, it, full);
+        if (sel.on && sel.pane === i && sel.set[full]) openMultiMenu();
+        else openItemMenu(i, it, full);
       }, 500);
     });
     row.addEventListener('pointermove', function (e) {
-      if (Math.abs(e.clientX - x0) > 10 || Math.abs(e.clientY - y0) > 10) cancel();
+      var dx = e.clientX - x0, dy = e.clientY - y0;
+      if (Math.abs(dx) > 10 || Math.abs(dy) > 10) cancel();
+      if (!swiped && Math.abs(dx) > 42 && Math.abs(dy) < 26) {
+        swiped = true;
+        suppressUntil = Date.now() + 700;
+        swipeSelect(i, full, it);
+        try { if (navigator.vibrate) navigator.vibrate(8); } catch (err) {}
+      }
     });
     row.addEventListener('pointerup', function (e) {
       cancel();
-      if (longFired || Date.now() < suppressUntil || Date.now() - downAt > 500) return;
+      if (longFired || swiped || Date.now() < suppressUntil || Date.now() - downAt > 500) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (sel.on) { selToggle(i, full, it); return; }
       if (it.d) enter(i, full);
       else openFile(full, it.n);
     });
@@ -686,6 +714,153 @@
     });
   }
 
+  // ---------------- 多选（左滑/右滑选中，仿 MT） ----------------
+  function selIndexOf(full) {
+    var items = sorted(panes[sel.pane].items), dir = panes[sel.pane].dir;
+    for (var k = 0; k < items.length; k++) {
+      var f = (items[k].p !== undefined) ? items[k].p : join(dir, items[k].n);
+      if (f === full) return k;
+    }
+    return -1;
+  }
+  function selPaint() {
+    var paneEl = $('pane' + sel.pane);
+    if (!paneEl) return;
+    for (var k = 0; k < paneEl.children.length; k++) {
+      var el = paneEl.children[k];
+      var p = el.getAttribute('data-p');
+      if (p) el.classList.toggle('sel', !!sel.set[p]);
+    }
+  }
+  function selUI() {
+    var n = Object.keys(sel.set).length;
+    var bs = $('bottomSel'), bo = $('bottom');
+    if (sel.on) { bs.classList.add('on'); bo.classList.add('off'); }
+    else { bs.classList.remove('on'); bo.classList.remove('off'); }
+    var ex = bs.querySelector('[data-sel="props"] span');
+    if (ex) ex.textContent = sel.on ? ('属性·' + n) : '属性';
+    selPaint();
+  }
+  function selEnter(i, full, it) {
+    sel.on = true; sel.pane = i;
+    sel.set[full] = { n: it.n, d: it.d, s: it.s, m: it.m };
+    sel.anchor = selIndexOf(full);
+    selUI();
+    toast('已选 1 项，点或滑继续选');
+  }
+  function selToggle(i, full, it) {
+    if (sel.set[full]) delete sel.set[full];
+    else sel.set[full] = { n: it.n, d: it.d, s: it.s, m: it.m };
+    sel.anchor = selIndexOf(full);
+    if (!Object.keys(sel.set).length) { selExit(); return; }
+    selUI();
+  }
+  function swipeSelect(i, full, it) {
+    if (!sel.on || sel.pane !== i) { selEnter(i, full, it); return; }
+    var idx = selIndexOf(full);
+    if (idx < 0) return;
+    var a = sel.anchor < 0 ? idx : sel.anchor;
+    var lo = Math.min(a, idx), hi = Math.max(a, idx);
+    var items = sorted(panes[i].items), dir = panes[i].dir;
+    for (var k = lo; k <= hi; k++) {
+      var f = (items[k].p !== undefined) ? items[k].p : join(dir, items[k].n);
+      sel.set[f] = { n: items[k].n, d: items[k].d, s: items[k].s, m: items[k].m };
+    }
+    sel.anchor = idx;
+    selUI();
+    toast('已选 ' + Object.keys(sel.set).length + ' 项');
+  }
+  function selExit() {
+    var old = sel.pane;
+    sel.on = false; sel.set = {}; sel.anchor = -1; sel.pane = old;
+    selUI();
+  }
+  function selItems() {
+    var out = [];
+    for (var k in sel.set) out.push({ p: k, n: sel.set[k].n, d: sel.set[k].d, s: sel.set[k].s });
+    return out;
+  }
+  function selSelectAll() {
+    var i = sel.pane, items = sorted(panes[i].items), dir = panes[i].dir;
+    items.forEach(function (it) {
+      var f = (it.p !== undefined) ? it.p : join(dir, it.n);
+      sel.set[f] = { n: it.n, d: it.d, s: it.s, m: it.m };
+    });
+    selUI();
+    toast('全选 ' + items.length + ' 项');
+  }
+  function selBatch(kind) {
+    var list = selItems();
+    if (!list.length) { toast('还没选东西'); return; }
+    var other = 1 - sel.pane, dir = panes[other].dir;
+    var apiPath = kind === 'copy' ? '/api/copy' : '/api/move';
+    var done = 0, fail = 0, at = 0;
+    function step() {
+      if (at >= list.length) {
+        toast((kind === 'copy' ? '复制' : '剪切') + '完成 ' + done + (fail ? '，失败 ' + fail : ''));
+        load(other, dir, { history: false });
+        if (kind === 'move') load(sel.pane, panes[sel.pane].dir, { history: false });
+        selExit();
+        return;
+      }
+      var it = list[at++];
+      fetch(apiPath + '?src=' + enc(it.p) + '&dst=' + enc(dir), { method: 'POST' })
+        .then(function (r) { return r.json(); })
+        .then(function (r) { if (r && r.error) fail++; else done++; })
+        .catch(function () { fail++; })
+        .then(step);
+    }
+    toast('正在' + (kind === 'copy' ? '复制' : '剪切') + ' ' + list.length + ' 项到 /' + dir);
+    step();
+  }
+  function selDownload() {
+    var list = selItems();
+    if (!list.length) { toast('还没选东西'); return; }
+    toast('正在打包 ' + list.length + ' 项…');
+    fetch('/api/dlzip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: list.map(function (it) { return it.p; }) })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.url) { window.location.href = d.url; return; }
+      toast((d && d.error) || '打包失败');
+    }).catch(function () { toast('请求失败'); });
+  }
+  function selProps() {
+    var list = selItems();
+    if (!list.length) { toast('还没选东西'); return; }
+    var size = 0, files = 0, dirs = 0, names = [];
+    list.forEach(function (it) {
+      size += it.s || 0;
+      if (it.d) dirs++; else files++;
+      names.push(it.n);
+    });
+    sheet('属性', function (box) {
+      [['名称', names.join('、')],
+       ['目录', '/' + (panes[sel.pane].dir || '')],
+       ['大小', fmtSize(size) + '（' + size + ' 字节）'],
+       ['选中', list.length + ' 项'],
+       ['文件', files + ' 个'],
+       ['文件夹', dirs + ' 个']].forEach(function (kv) {
+        var r = document.createElement('div');
+        r.className = 'kv';
+        var k = document.createElement('div'); k.className = 'k'; k.textContent = kv[0];
+        var v = document.createElement('div'); v.className = 'v'; v.textContent = kv[1];
+        r.appendChild(k); r.appendChild(v);
+        box.appendChild(r);
+      });
+    });
+  }
+  function openMultiMenu() {
+    var list = selItems();
+    sheet('已选 ' + list.length + ' 项', function (box) {
+      sheetItem(box, '复制到另一栏', '/' + (panes[1 - sel.pane].dir || ''), function () { selBatch('copy'); });
+      sheetItem(box, '剪切到另一栏', '/' + (panes[1 - sel.pane].dir || ''), function () { selBatch('move'); });
+      sheetItem(box, '下载选中项', '打包成一个 zip 交给浏览器', function () { selDownload(); });
+      sheetItem(box, '属性', '看看这批东西一共多大', function () { selProps(); });
+    });
+  }
+
   function doMore() {
     var i = active;
     sheet('更多', function (box) {
@@ -790,6 +965,18 @@
     };
   });
 
+  document.querySelectorAll('#bottomSel button').forEach(function (b) {
+    b.onclick = function () {
+      var a = b.getAttribute('data-sel');
+      if (a === 'exit') selExit();
+      else if (a === 'all') selSelectAll();
+      else if (a === 'copy') selBatch('copy');
+      else if (a === 'cut') selBatch('move');
+      else if (a === 'dl') selDownload();
+      else if (a === 'props') selProps();
+    };
+  });
+
   $('moreBtn').onclick = function () { doMore(); };
 
   $('pathLbl').onclick = function () {
@@ -805,7 +992,7 @@
   // ---------------- 自动同步（2 秒一轮） ----------------
   setInterval(function () {
     if ($('sheet').classList.contains('show') || $('modal').classList.contains('show') ||
-        $('dlg').classList.contains('show') || document.hidden) return;
+        $('dlg').classList.contains('show') || document.hidden || sel.on) return;
     for (var i = 0; i < 2; i++) {
       (function (idx) {
         api('/api/sig?path=' + enc(panes[idx].dir)).then(function (s) {
