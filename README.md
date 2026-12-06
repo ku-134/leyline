@@ -12,7 +12,11 @@ server/
   run.sh            启动 / 守护入口
 ```
 
-客户端 APK 见 [Releases](../../releases)：安卓 WebView 壳，自动发现节点、输口令、接管返回手势、下载直链交给系统浏览器。
+客户端 APK 见 [Releases](../../releases)：安卓 WebView 壳。
+
+v2.3 起壳子有了自己的原生主页，和服务器上的 Web 前端分开：顶栏是「菜单 / 连接状态 / 刷新」，左侧滑出抽屉（主页、切换节点、手动地址、断开连接、诊断日志、关于）；主页把扫到的节点按「本机地脉」「局域网中的其他地脉」分组列出，本机标绿点、别的机器标蓝点，点一行就连，长按可复制地址或移除。发现不再「命中即停」，本机地址、上次地址和整个 /24 网段都会扫；会话有效时自动进入，失效才问口令。弹层都是内联的深色卡片，不用系统对话框。
+
+App 源码在 `app/`，`app/build.sh` 不依赖 Gradle（aapt2 → javac → d8 → zipalign → apksigner），版本号也在脚本里改。
 
 ## 协议
 
@@ -57,4 +61,4 @@ python3 server/cloud_server.py
 
 - 仅设计为局域网使用，不打算暴露公网
 - 服务端要求 Python 3.8+，可选 Pillow（有就生成缩略图，没有则回退到类型图标）
-- 打包客户端：`sh build.sh`（aapt2 → javac → d8 → zipalign → apksigner，不依赖 Gradle）
+- 打包客户端：`sh app/build.sh`（aapt2 → javac → d8 → zipalign → apksigner，不依赖 Gradle）
