@@ -41,8 +41,9 @@
   .row:active { background: var(--accent2); }
   .ic { position: relative; width: 32px; height: 32px; flex: 0 0 32px; border-radius: 7px; overflow: hidden;
         display: grid; place-items: center; background: rgba(128,128,128,.08); }
-  .ic svg { width: 20px; height: 20px; }
+  .ic svg { width: 28px; height: 28px; display: block; }
   .ic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .ic img.apki { position: static; width: 26px; height: 26px; object-fit: contain; border-radius: 6px; }
   .meta { flex: 1; min-width: 0; }
   .name { font-size: 12.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub { font-size: 10px; color: var(--dim); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -187,14 +188,15 @@
   var sortKey = 'name';
 
   var COLORS = { folder: '#c6a15b', img: '#6fc47a', vid: '#e08a4f', aud: '#a884e0',
-                 arc: '#c9a227', doc: '#5f9dd6', txt: '#5f9dd6', other: '#8b9891' };
+                 arc: '#c9a227', apk: '#3ddc84', doc: '#5f9dd6', txt: '#5f9dd6', other: '#8b9891' };
   var PT_FOLDER = 'M3 6.5A1.5 1.5 0 0 1 4.5 5h4l1.6 2H19a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H4.5A1.5 1.5 0 0 1 3 17.5v-11Z';
   var PT_FILE = 'M6 3.5h7L18 8.5v12H6v-17Zm7 0v5h5';
   var GROUPS = {
     img: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico', '.avif', '.heic'],
     vid: ['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.ts', '.flv'],
     aud: ['.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac', '.opus', '.amr'],
-    arc: ['.zip', '.rar', '.7z', '.tar', '.gz', '.apk', '.rpk', '.xz'],
+    arc: ['.zip', '.rar', '.7z', '.tar', '.gz', '.rpk', '.xz'],
+    apk: ['.apk'],
     doc: ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx'],
     txt: ['.txt', '.md', '.json', '.py', '.js', '.css', '.html', '.htm', '.xml', '.yml', '.yaml', '.ini',
           '.conf', '.log', '.sh', '.bat', '.csv', '.srt', '.ass', '.vtt', '.toml', '.java', '.kt', '.c', '.h', '.cpp']
@@ -209,10 +211,25 @@
     for (var k in GROUPS) { if (GROUPS[k].indexOf(e) >= 0) return k; }
     return 'other';
   }
-  function svgIcon(kind) {
+  function badgeText(n) {
+    var e = extOf(n).replace('.', '').toUpperCase();
+    if (!e) return 'FILE';
+    return e.length > 4 ? e.slice(0, 4) : e;
+  }
+  function svgIcon(kind, name) {
     var c = COLORS[kind] || COLORS.other;
-    var d = (kind === 'folder') ? PT_FOLDER : PT_FILE;
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="' + c + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="' + d + '"/></svg>';
+    if (kind === 'folder') {
+      return '<svg viewBox="0 0 32 32" fill="none" stroke="' + c + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
+        + '<path d="M4 9.5A2 2 0 0 1 6 7.5h6.4l2.2 2.7H26a2 2 0 0 1 2 2v12.3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9.5Z" fill="' + c + '22"/></svg>';
+    }
+    var lab = badgeText(name || '');
+    var fs = lab.length >= 4 ? 7.2 : (lab.length === 3 ? 8.4 : 9.6);
+    return '<svg viewBox="0 0 32 32">'
+      + '<path d="M7 3.5h12.5L25 9v19.5H7V3.5Z" fill="' + c + '1f" stroke="' + c + '" stroke-width="1.6" stroke-linejoin="round"/>'
+      + '<path d="M19.5 3.5V9H25" fill="none" stroke="' + c + '" stroke-width="1.6" stroke-linejoin="round"/>'
+      + '<text x="16" y="24.6" text-anchor="middle" font-size="' + fs + '" font-weight="700" letter-spacing="0.2"'
+      + ' font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" fill="' + c + '">' + lab + '</text>'
+      + '</svg>';
   }
   function fmtSize(n) {
     if (!n) return '0B';
@@ -374,8 +391,15 @@
       row.className = 'row';
       var ic = document.createElement('div');
       ic.className = 'ic';
-      ic.innerHTML = svgIcon(kind);
-      if (kind === 'img') {
+      ic.innerHTML = svgIcon(kind, it.n);
+      if (kind === 'apk') {
+        var ai = document.createElement('img');
+        ai.className = 'apki';
+        ai.loading = 'lazy';
+        ai.src = '/thumb?path=' + enc(full) + '&w=96';
+        ai.onerror = function () { ai.remove(); };
+        ic.appendChild(ai);
+      } else if (kind === 'img') {
         var im = document.createElement('img');
         im.loading = 'lazy';
         im.src = '/thumb?path=' + enc(full) + '&w=120';
