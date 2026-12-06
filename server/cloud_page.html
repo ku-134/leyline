@@ -72,6 +72,8 @@
   .item .v { font-size: 11.5px; color: var(--dim); }
   .item.danger { color: #e06c6c; }
   .kv { display: flex; gap: 10px; padding: 7px 8px; font-size: 12.5px; }
+  .prop-preview { display: grid; place-items: center; padding: 6px 8px 12px; }
+  .prop-preview img { max-width: 100%; max-height: 180px; border-radius: 10px; background: rgba(128,128,128,.08); }
   .kv .k { width: 62px; flex: 0 0 62px; color: var(--dim); }
   .kv .v { flex: 1; min-width: 0; word-break: break-all;
            -webkit-user-select: text; -moz-user-select: text; user-select: text;
@@ -186,6 +188,8 @@
   ];
   var active = 0;
   var sortKey = 'name';
+  var showThumbs = true;
+  try { showThumbs = localStorage.getItem('vc_thumbs') !== '0'; } catch (e) {}
 
   var COLORS = { folder: '#c6a15b', img: '#6fc47a', vid: '#e08a4f', aud: '#a884e0',
                  arc: '#c9a227', apk: '#3ddc84', doc: '#5f9dd6', txt: '#5f9dd6', other: '#8b9891' };
@@ -392,14 +396,14 @@
       var ic = document.createElement('div');
       ic.className = 'ic';
       ic.innerHTML = svgIcon(kind, it.n);
-      if (kind === 'apk') {
+      if (showThumbs && kind === 'apk') {
         var ai = document.createElement('img');
         ai.className = 'apki';
         ai.loading = 'lazy';
         ai.src = '/thumb?path=' + enc(full) + '&w=96';
         ai.onerror = function () { ai.remove(); };
         ic.appendChild(ai);
-      } else if (kind === 'img') {
+      } else if (showThumbs && kind === 'img') {
         var im = document.createElement('img');
         im.loading = 'lazy';
         im.src = '/thumb?path=' + enc(full) + '&w=120';
@@ -575,6 +579,17 @@
     api('/api/stat?path=' + enc(full)).then(function (d) {
       if (d.error) { toast(d.error); return; }
       sheet('属性', function (box) {
+        var _e = extOf(d.name);
+        if (!d.is_dir && (GROUPS.img.indexOf(_e) >= 0 || GROUPS.apk.indexOf(_e) >= 0)) {
+          var _pv = document.createElement('div');
+          _pv.className = 'prop-preview';
+          var _pi = document.createElement('img');
+          _pi.src = '/thumb?path=' + enc(full) + '&w=360';
+          _pi.onerror = function () { _pv.remove(); };
+          _pv.appendChild(_pi);
+          box.appendChild(_pv);
+        }
+        void 0;
         [['名称', d.name], ['路径', '/' + d.path],
          ['类型', d.is_dir ? '文件夹' : (extOf(d.name) || '文件')],
          ['大小', d.is_dir ? (d.count + ' 项') : fmtSize(d.size)],
@@ -685,6 +700,13 @@
       sheetItem(box, '排序：' + ({ name: '名称', mtime: '时间', size: '大小' })[sortKey], '', function () {
         sortKey = sortKey === 'name' ? 'mtime' : (sortKey === 'mtime' ? 'size' : 'name');
         render(0); render(1);
+      });
+      sheetItem(box, (showThumbs ? '✓ ' : '') + '列表显示预览图', showThumbs ? '已开启，点一下关掉（属性里仍可看）' : '已关闭，只在属性里看图', function () {
+        showThumbs = !showThumbs;
+        try { localStorage.setItem('vc_thumbs', showThumbs ? '1' : '0'); } catch (e) {}
+        render(0); render(1);
+        toast(showThumbs ? '列表里显示预览图' : '列表里不显示预览图');
+        doMore();
       });
       sheetItem(box, '立即刷新两栏', '', function () {
         reloadKeepScroll(0); reloadKeepScroll(1);
