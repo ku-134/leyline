@@ -77,6 +77,70 @@ def thumb_file(p, w=200):
         return None
 
 
+def apk_icon_file(p, w=160):
+    """从 APK / RPK 里挑一张最像应用图标的 png，缩成小图缓存"""
+    if not _HAS_PIL:
+        return None
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    key = hashlib.md5(('apk|%s|%d|%d' % (p, w, int(st.st_mtime))).encode('utf-8')).hexdigest()
+    out = os.path.join(THUMB_DIR, key + '.png')
+    if os.path.exists(out):
+        return out
+    try:
+        import io
+        import zipfile
+        best = None
+        best_score = -1
+        with zipfile.ZipFile(p) as z:
+            for n in z.namelist():
+                low = n.lower()
+                if not low.endswith('.png') or '/res/' not in ('/' + low):
+                    continue
+                base = low.rsplit('/', 1)[-1]
+                if ('launcher' not in base and 'app_icon' not in base
+                        and 'appicon' not in base and not base.startswith('ic_')
+                        and base not in ('icon.png', 'ic.png')):
+                    continue
+                score = 0
+                for tag, s in (('xxxhdpi', 90), ('xxhdpi', 80), ('xhdpi', 70),
+                               ('hdpi', 55), ('mdpi', 40), ('ldpi', 20)):
+                    if tag in low:
+                        score = s
+                        break
+                if score > best_score:
+                    best, best_score = n, score
+            if best is None:
+                cand = []
+                for info in z.infolist():
+                    low = info.filename.lower()
+                    if low.startswith('res/') and low.endswith('.png') and info.file_size > 200:
+                        cand.append((info.file_size, info.filename))
+                cand.sort(reverse=True)
+                for _, n in cand[:6]:
+                    try:
+                        probe = Image.open(io.BytesIO(z.read(n)))
+                        wd, ht = probe.size
+                    except Exception:
+                        continue
+                    if wd >= 32 and ht >= 32 and abs(wd - ht) <= max(wd, ht) * 0.4:
+                        best = n
+                        break
+            if best is None:
+                return None
+            data = z.read(best)
+        im = Image.open(io.BytesIO(data)).convert('RGBA')
+        im.thumbnail((w, w), Image.LANCZOS)
+        tmp = out + '.part'
+        im.save(tmp, 'PNG')
+        os.replace(tmp, out)
+        return out
+    except Exception:
+        return None
+
+
 def abs_of(rel):
     rel = (rel or '').replace('\\', '/').split('?')[0]
     parts = [p for p in rel.split('/') if p not in ('', '.', '..')]
@@ -422,6 +486,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 w = 200
             w = max(64, min(w, 640))
+            if rel.lower().endswith(('.apk', '.rpk')):
+                ap = apk_icon_file(abs_of(rel), w)
+                if ap:
+                    self._send_cache_file(ap, 'image/png')
+                else:
+                    self._json({'error': 'no icon'}, 404)
+                return
             tp = thumb_file(abs_of(rel), w)
             if tp:
                 self._send_cache_file(tp, 'image/jpeg')
