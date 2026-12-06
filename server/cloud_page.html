@@ -347,6 +347,7 @@
 
   function load(i, dir, opts) {
     opts = opts || {};
+    if (sel.on && sel.pane === i) selExit();
     var p = panes[i];
     if (opts.history !== false && dir !== p.dir) {
       p.back.push(p.dir);
@@ -1023,6 +1024,10 @@
 
   function doSync() {
     var i = active, other = 1 - i;
+    if (sel.on && sel.pane === other) {
+      toast('那一栏正在多选，先退出多选再同步吧');
+      return;
+    }
     load(other, panes[i].dir, { history: false });
     toast('已同步到' + (other === 0 ? '左' : '右') + '栏');
   }
