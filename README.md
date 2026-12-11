@@ -28,6 +28,12 @@ server/                         Python 版服务端（可独立运行）
   run.sh
 ```
 
+## v4.2 做了什么
+
+- **设备标识**：`/api/ping` 带上稳定的 `device` id，同一台机器的回环地址、局域网地址、多端口只算一个节点；请求头也带 `X-VoidCloud-Device`
+- **本机 IP**：开启本机节点后主页显示真实的局域网地址（如 `192.168.2.210:8080`），不再是 `127.0.0.1`
+- **宽屏适配**：内容与顶栏限制在 760dp 内居中，悬浮底栏最宽 460dp 居中，不再在平板上拉满整行
+
 ## v4.1 做了什么
 
 - **服务端内置**：`CloudServer` 覆盖 `ping / handshake / auth / info / list / search / sig / resolve / stat / dl / raw / thumb / upload / mkdir / newfile / rename / delete / copy / move / write / dlzip`

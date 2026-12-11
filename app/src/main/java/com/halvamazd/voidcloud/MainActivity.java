@@ -69,7 +69,7 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 1001;
     private static final int[] PORTS = {8080, 8081, 8000, 5000, 8765, 9000, 3000};
     private static final String PROBE = "nahida";
-    private static final String VERSION = "4.1";
+    private static final String VERSION = "4.2";
 
     private static final int ST_OFF = 0;
     private static final int ST_CONNECTED = 1;
@@ -87,6 +87,7 @@ public class MainActivity extends Activity {
         int port;
         boolean local;
         int latency = -1;
+        String device = "";
 
         Node(String u) {
             url = u;
@@ -247,6 +248,18 @@ public class MainActivity extends Activity {
         return prefs().getString("session", "");
     }
 
+    private String deviceId() {
+        String d = prefs().getString("device_id", "");
+        if (!d.isEmpty()) return d;
+        byte[] b = new byte[8];
+        new java.security.SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder();
+        for (byte x : b) sb.append(String.format(Locale.US, "%02x", x & 0xFF));
+        d = sb.toString();
+        prefs().edit().putString("device_id", d).apply();
+        return d;
+    }
+
     private LinearLayout colBox() {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
@@ -352,10 +365,9 @@ public class MainActivity extends Activity {
         root.addView(col, new FrameLayout.LayoutParams(MP, MP));
 
         tabBar = buildTabs();
-        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(MP, WC);
-        tlp.gravity = Gravity.BOTTOM;
-        tlp.leftMargin = dp(14);
-        tlp.rightMargin = dp(14);
+        int bw = Math.min(getResources().getDisplayMetrics().widthPixels - dp(28), dp(460));
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(Math.max(dp(280), bw), WC);
+        tlp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         tlp.bottomMargin = dp(16);
         root.addView(tabBar, tlp);
 
@@ -383,6 +395,24 @@ public class MainActivity extends Activity {
         updateHome();
         updateStage();
         updateDrawer();
+    }
+
+    private View centeredWrap(View content) {
+        FrameLayout holder = new FrameLayout(this);
+        int w = Math.min(getResources().getDisplayMetrics().widthPixels, dp(760));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, WC);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        holder.addView(content, lp);
+        return holder;
+    }
+
+    private View centeredFull(View content) {
+        FrameLayout holder = new FrameLayout(this);
+        int w = Math.min(getResources().getDisplayMetrics().widthPixels, dp(760));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, MP);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        holder.addView(content, lp);
+        return holder;
     }
 
     private View buildHeader() {
@@ -416,7 +446,13 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(40), dp(40));
         mlp.leftMargin = dp(8);
         bar.addView(iconButton(IconView.MENU, this::openDrawer), mlp);
-        head.addView(bar);
+
+        FrameLayout barWrap = new FrameLayout(this);
+        FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(
+                Math.min(getResources().getDisplayMetrics().widthPixels, dp(760)), WC);
+        wlp.gravity = Gravity.CENTER_HORIZONTAL;
+        barWrap.addView(bar, wlp);
+        head.addView(barWrap);
 
         View line = new View(this);
         line.setBackgroundColor(Ui.LINE);
@@ -503,7 +539,7 @@ public class MainActivity extends Activity {
         homeList = colBox();
         box.addView(homeList);
 
-        sc.addView(box, new ScrollView.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(box), new ScrollView.LayoutParams(MP, WC));
         return sc;
     }
 
@@ -607,7 +643,7 @@ public class MainActivity extends Activity {
         manual.setOnClickListener(v -> showManualOverlay());
         box.addView(manual, top(12));
 
-        sc.addView(box, new ScrollView.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(box), new ScrollView.LayoutParams(MP, WC));
         return sc;
     }
 
@@ -642,7 +678,7 @@ public class MainActivity extends Activity {
         tip.setGravity(Gravity.CENTER);
         tip.setPadding(0, dp(10), 0, dp(4));
         page.addView(tip);
-        return page;
+        return centeredFull(page);
     }
 
     private View buildAbout() {
@@ -688,7 +724,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         foot.setPadding(0, dp(26), 0, dp(10));
         box.addView(foot);
 
-        sc.addView(box, new ScrollView.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(box), new ScrollView.LayoutParams(MP, WC));
         return sc;
     }
 
@@ -1569,19 +1605,36 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
     private void afterServerStart() {
         if (ServerService.isRunning()) {
             int p = ServerService.port();
-            String url = "http://127.0.0.1:" + p;
-            log(1, "本机服务端运行在端口 " + p + "，根目录 /sdcard");
+            String ip = wifiIp();
+            String host = (ip == null || ip.isEmpty()) ? "127.0.0.1" : ip;
+            String url = "http://" + host + ":" + p;
+            String dev = deviceId();
+            log(1, "本机服务端运行在端口 " + p + " · " + host);
             File sd = Environment.getExternalStorageDirectory();
             boolean can = sd.listFiles() != null;
             log(can ? 1 : 3, can ? "存储可读 · " + sd.getAbsolutePath()
                     : "存储不可读，所有文件访问权限可能没生效");
-            if (findNode(url) == null) {
-                Node n = new Node(url);
-                n.local = true;
-                nodes.add(n);
-                saveNodes();
-                renderNodes();
+            Node n = null;
+            for (Node x : nodes) {
+                if (dev.equals(x.device)) {
+                    n = x;
+                    break;
+                }
             }
+            if (n == null) {
+                n = findNode(url);
+            }
+            if (n == null) {
+                n = new Node(url);
+                nodes.add(n);
+            }
+            n.url = url;
+            n.host = host;
+            n.port = p;
+            n.device = dev;
+            n.local = true;
+            saveNodes();
+            renderNodes();
             if (!url.equals(base)) auth(url, CloudServer.PASS);
         } else {
             String e = ServerService.error();
@@ -1702,8 +1755,17 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             String r = http(u + "/api/ping", "GET", null, true);
             if (r != null && "voidcloud".equals(jsonField(r, "app"))) {
                 final int ms = (int) (System.currentTimeMillis() - t0);
+                final String dev = jsonField(r, "device");
                 ui.post(() -> {
                     Node n = findNode(u);
+                    if (n == null && dev != null && !dev.isEmpty()) {
+                        for (Node x : nodes) {
+                            if (dev.equals(x.device)) {
+                                n = x;
+                                break;
+                            }
+                        }
+                    }
                     boolean added = false;
                     if (n == null) {
                         Node twin = null;
@@ -1720,12 +1782,22 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
                             n = twin;
                         } else {
                             n = new Node(u);
+                            n.device = dev == null ? "" : dev;
                             n.local = isLocal(n.host);
                             nodes.add(n);
                             added = true;
                         }
                     }
-                    n.latency = ms;
+                    if (n != null && isLoopback(n.host) && !isLoopback(hostOf(u))) {
+                        n.url = u;
+                        n.host = hostOf(u);
+                        n.port = portOfUrl(u);
+                    }
+                    if (n != null) {
+                        if (dev != null && !dev.isEmpty()) n.device = dev;
+                        n.latency = ms;
+                        n.local = isLocal(n.host);
+                    }
                     saveNodes();
                     renderNodes();
                     if (added) {
@@ -1934,6 +2006,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             c.setConnectTimeout(900);
             c.setReadTimeout(2500);
             c.setRequestMethod(method);
+            c.setRequestProperty("X-VoidCloud-Device", deviceId());
             if (probe) c.setRequestProperty("X-VoidCloud-Probe", PROBE);
             if (sess != null && !sess.isEmpty()) c.setRequestProperty("X-VoidCloud-Session", sess);
             if (body != null) {
@@ -2038,7 +2111,8 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
     private void saveNodes() {
         StringBuilder sb = new StringBuilder();
         for (Node n : nodes) {
-            sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\n');
+            sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\t')
+                    .append(n.device == null ? "" : n.device).append('\n');
         }
         prefs().edit().putString("node_list", sb.toString()).apply();
     }
@@ -2054,6 +2128,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             if (findNode(u) != null) continue;
             Node n = new Node(u);
             n.local = p.length > 1 ? "1".equals(p[1]) : isLocal(n.host);
+            n.device = p.length > 2 ? p[2] : "";
             if (n.local) {
                 boolean twin = false;
                 for (Node x : nodes) {
@@ -2090,6 +2165,10 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         } catch (Exception e) {
             return 8080;
         }
+    }
+
+    private boolean isLoopback(String host) {
+        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
     }
 
     private String gatewayIp() {

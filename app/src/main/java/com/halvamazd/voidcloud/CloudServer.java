@@ -62,6 +62,7 @@ public class CloudServer {
     private final File root;
     private final File cache;
     private final byte[] secret;
+    private final String deviceId;
     private final ExecutorService pool = Executors.newFixedThreadPool(8);
     private final Map<String, Long> challenges = new ConcurrentHashMap<>();
     private final Map<String, String> htmlCache = new HashMap<>();
@@ -79,6 +80,18 @@ public class CloudServer {
         cache = new File(ctx.getCacheDir(), "leyline");
         if (!cache.exists()) cache.mkdirs();
         secret = loadSecret();
+        deviceId = loadDevice();
+    }
+
+    private String loadDevice() {
+        SharedPreferences p = ctx.getSharedPreferences("leyline", Context.MODE_PRIVATE);
+        String d = p.getString("device_id", "");
+        if (!d.isEmpty()) return d;
+        byte[] b = new byte[8];
+        new SecureRandom().nextBytes(b);
+        d = hex(b);
+        p.edit().putString("device_id", d).apply();
+        return d;
     }
 
     private byte[] loadSecret() {
@@ -221,7 +234,8 @@ public class CloudServer {
                 json(out, 404, "{\"error\":\"not found\"}");
                 return;
             }
-            json(out, 200, "{\"app\":\"voidcloud\",\"name\":\"地脉直连\",\"api\":2}");
+            json(out, 200, "{\"app\":\"voidcloud\",\"name\":\"地脉直连\",\"api\":2,\"device\":\""
+                    + deviceId + "\"}");
             return;
         }
         if (path.equals("/api/handshake")) {
@@ -276,7 +290,8 @@ public class CloudServer {
         if (path.equals("/api/info")) {
             boolean readable = root.listFiles() != null;
             json(out, 200, "{\"root\":\"" + esc(root.getAbsolutePath()) + "\",\"port\":" + port
-                    + ",\"uptime\":" + getUptime() + ",\"engine\":\"java\",\"files\":" + readable + "}");
+                    + ",\"uptime\":" + getUptime() + ",\"engine\":\"java\",\"files\":" + readable
+                    + ",\"device\":\"" + deviceId + "\"}");
             return;
         }
 
