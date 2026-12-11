@@ -1,64 +1,85 @@
 # 地脉直连 · Leyline
 
-把手机变成一台**只认自己人**的局域网文件站：服务端是一个零依赖的 Python 脚本，客户端是一个 WebView 壳 App。
-普通浏览器打开 IP 只会看到「需要地脉直连客户端」，通过握手的 App 才能拿到会话、浏览、上传、编辑、下载。
+把手机变成一台**只认自己人**的局域网文件站。
+
+v4 起，服务端不再依赖外部 Python 进程：整套 HTTP 服务用 Java 重写，直接跑在 App 里。一个 APK 同时是节点和客户端，抽屉里点一下「本机节点」，手机就开始对外提供文件站。
+
+原来的 Python 版仍然保留在 `server/`，需要常驻守护、或者想在没有 App 的机器上跑，继续用它就行。
 
 ## 组成
 
 ```
-server/
-  cloud_server.py   服务端（Python 3 标准库，零第三方依赖）
-  cloud_page.html   前端页面（双栏文件管理器，服务端按 mtime 热加载）
-  run.sh            启动 / 守护入口
+app/
+  build.sh                     手动构建（aapt2 → javac → d8 → zipalign → apksigner，不依赖 Gradle）
+  src/main/AndroidManifest.xml
+  src/main/java/com/halvamazd/voidcloud/
+    MainActivity.java          原生四页：主页 / 节点 / 日志 / 我的
+    CloudServer.java           Java 版服务端（ServerSocket + 线程池，零第三方依赖）
+    ServerService.java         前台服务 + 唤醒锁，负责常驻
+    WorldTree.java             世界树自绘与四态动画
+    IconView.java              24 栅格手绘图标
+    Widgets.java               辉光 / 信号格 / 脉冲点
+    Ui.java                    色板与视觉规范
+  src/main/assets/cloud_page.html   文件站前端（由 App 自己发出来）
+
+server/                         Python 版服务端（可独立运行）
+  cloud_server.py
+  cloud_page.html
+  run.sh
 ```
 
-客户端 APK 见 [Releases](../../releases)：安卓 WebView 壳。
+## v4.1 做了什么
 
-v2.3 起壳子有了自己的原生主页，和服务器上的 Web 前端分开：顶栏是「菜单 / 连接状态 / 刷新」，左侧滑出抽屉（主页、切换节点、手动地址、断开连接、诊断日志、关于）；主页把扫到的节点按「本机地脉」「局域网中的其他地脉」分组列出，本机标绿点、别的机器标蓝点，点一行就连，长按可复制地址或移除。发现不再「命中即停」，本机地址、上次地址和整个 /24 网段都会扫；会话有效时自动进入，失效才问口令。弹层都是内联的深色卡片，不用系统对话框。
-
-App 源码在 `app/`，`app/build.sh` 不依赖 Gradle（aapt2 → javac → d8 → zipalign → apksigner），版本号也在脚本里改。
+- **服务端内置**：`CloudServer` 覆盖 `ping / handshake / auth / info / list / search / sig / resolve / stat / dl / raw / thumb / upload / mkdir / newfile / rename / delete / copy / move / write / dlzip`
+- **一套口径**：口令「世界树」、HMAC 签名的会话与下载票据、探针头，与 Python 版保持一致，老客户端不用改
+- **本机节点**：抽屉一键开关，前台服务常驻；8080 被占会自动往后找端口，界面显示实际端口
+- **权限**：Android 11+ 需要「所有文件访问权限」，App 内有引导页；授权返回会自动重启服务端，没有权限时 `/api/list` 直接报错而不是假装空目录
+- **顶栏**：状态栏一体化，标题与刷新/菜单固定在顶部，不再跟着页面滚动
+- **底栏**：悬浮胶囊，选中项玉色圆角底；进入文件站时自动收起
+- **文件站**：Web 端底部操作栏同样改成悬浮式，列表底部留白，不会被挡
+- **过渡**：切页淡入上浮、页签回弹、弹层缩放、按钮按压反馈
 
 ## 协议
 
 | 步骤 | 请求 | 说明 |
 | --- | --- | --- |
-| 探针 | `GET /api/ping` + 请求头 `X-VoidCloud-Probe: nahida` | 不带这个头一律 404，浏览器翻不到这里有服务 |
+| 探针 | `GET /api/ping` + 请求头 `X-VoidCloud-Probe: nahida` | 不带这个头一律 404 |
 | 握手 | `POST /api/handshake` + 同上请求头 | 返回一次性 `challenge`，180 秒有效 |
 | 验证 | `POST /api/auth` `{"challenge":"...","pass":"世界树"}` | 通过后下发 `vc=<过期时间>.<签名>` Cookie（7 天） |
 | 使用 | 页面 / `/api/*` / `/raw` / `/thumb` | 会话期内正常访问，无票一律 403 |
 
-下载与预览不直接给文件，而是先换一次性直链：
+下载仍然先换一次性直链：
 
-- `GET /api/dl?path=<相对路径>[&inline=1]` → `{"url":"/dl/<ticket>/<文件名>"}`
-- 直链是**签名式**的：`/dl/<过期时间>.<签名>/<文件名>?p=<URL 编码的路径>`，6 小时有效、可反复访问（支持多段 Range 与 HEAD，方便大文件续传和视频拖进度）；改路径会让签名失配 → 403，服务重启也不会让已发出的链接作废
-
-口令用环境变量覆盖：`CLOUD_PASS='你的口令' python3 cloud_server.py`
+- `GET /api/dl?path=<相对路径>[&inline=1]` → `{"url":"/dl/<过期时间>.<签名>/<文件名>?p=<路径>"}`
+- 6 小时有效、可反复访问，支持多段 Range 与 HEAD；改路径签名失配 → 403，服务重启不会让旧链接作废
 
 ## 启动
+
+用 App：
+
+1. 安装 `app` 构建出的 APK
+2. 打开抽屉 → 「本机节点」
+3. 首次会要求「所有文件访问权限」，去系统设置打开后返回
+4. 起来后自动连接 `127.0.0.1:<端口>`，主页按钮变成「进入文件站」
+
+用 Python：
 
 ```sh
 python3 server/cloud_server.py
 # 默认根目录 /sdcard，端口 8080，监听 0.0.0.0
-# 可选：CLOUD_ROOT=/sdcard CLOUD_PORT=8080 CLOUD_PASS=世界树
+# 可选：CLOUD_ROOT=/sdcard CLOUD_PORT=8080
 ```
 
-`run.sh` 负责常驻：每 60 秒做一次健康检查（探针 + HTTP 200），挂了就拉起来，日志写在 `/home/leyline_guard.log`。
+## 构建
 
-## 功能
-
-- 双栏浏览，最近触摸侧高亮，中间暗影表示层级
-- 单点进入 / 打开，长按出操作菜单（编辑、下载、复制到另一栏、移动、重命名、属性、删除）
-- **多选（仿 MT）**：左右轻扫一行即选中，再滑另一个文件做区间选择；选择栏有全选 / 反选 / 退出 / 选同类 / 操作（复制、剪切、打包下载、属性）；单击切换选中，长按已选项进多选菜单。选择绑定在「那一栏」，切到另一栏不丢，回来接着选；目录一变更该栏选择自动退出
-- 文件图标是「纸张 + 后缀徽标」按类别配色，APK / RPK 会从包里提取应用图标（优先 manifest 声明的 `application-icon`，资源名混淆也认；再不行回退徽标，绝不抓 UI 素材）；「更多」里可一键关掉列表预览图
-- 图片服务端 PIL 缩略图（160px，缓存到 `/tmp/cloud_thumbs`）；APK 图标与缩略图同一套缓存，并发限 2、失败记标记、7 天自动清理
-- 多选打包下载：`POST /api/dlzip {"paths":[...]}` → `{"url":"/dlz/<exp>.<sig>/<名字>.zip?t=<tok>"}`，只打包不压缩，1 小时有效、签名校验防篡改；临时包在 `.leyline_tmp/`，2 小时自动清理
-- 文本类内置编辑器，保存直接写回原文件
-- 上传、新建文件 / 文件夹、跨栏复制移动、递归搜索
-- 每 2 秒比对目录签名，外部改动自动刷新（保留滚动位置；有选择的那一栏暂停）
-- 内置居中对话框，路径输错会退回第一个存在的层级并提示
+```sh
+sh app/build.sh
+# 产物 app/VoidCloud.apk，版本号在脚本里改
+```
 
 ## 说明
 
 - 仅设计为局域网使用，不打算暴露公网
-- 服务端要求 Python 3.8+，可选 Pillow（有就生成缩略图，没有则回退到类型图标）
-- 打包客户端：`sh app/build.sh`（aapt2 → javac → d8 → zipalign → apksigner，不依赖 Gradle）
+- targetSdk 34，minSdk 24
+- 服务端要读 `/sdcard`，Android 11+ 必须授予「所有文件访问权限」，这是系统限制，不是应用能绕过的
+- Python 版需要 Python 3.8+，可选 Pillow（有就生成缩略图）

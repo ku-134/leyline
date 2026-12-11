@@ -2,18 +2,23 @@ package com.halvamazd.voidcloud;
 
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.drawable.GradientDrawable;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -28,15 +33,17 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -46,10 +53,13 @@ import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.URL;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,371 +69,814 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 1001;
     private static final int[] PORTS = {8080, 8081, 8000, 5000, 8765, 9000, 3000};
     private static final String PROBE = "nahida";
-    private static final String VERSION = "2.3";
+    private static final String VERSION = "4.1";
 
-    private static final int C_BG = 0xFF0E1811;
-    private static final int C_BAR = 0xFF14211A;
-    private static final int C_CARD = 0xFF182620;
-    private static final int C_LINE = 0xFF23342B;
-    private static final int C_ACCENT = 0xFF7FD18A;
-    private static final int C_TEXT = 0xFFDFEADF;
-    private static final int C_DIM = 0xFF6B7A6D;
-    private static final int C_BLUE = 0xFF8AA6C0;
+    private static final int ST_OFF = 0;
+    private static final int ST_CONNECTED = 1;
+    private static final int ST_CONNECTING = 2;
+    private static final int ST_FAIL = 3;
+
+    private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    private static final SimpleDateFormat FMT = new SimpleDateFormat("HH:mm:ss", Locale.US);
 
     private static class Node {
         String url;
         String host;
         int port;
         boolean local;
+        int latency = -1;
+
+        Node(String u) {
+            url = u;
+            try {
+                URL url0 = new URL(u);
+                host = url0.getHost();
+                port = url0.getPort() > 0 ? url0.getPort() : 80;
+            } catch (Exception e) {
+                host = u;
+                port = 8080;
+            }
+        }
     }
 
-    private WebView web;
-    private TextView titleText;
-    private TextView statusLine;
-    private LinearLayout nodeListLocal;
-    private LinearLayout nodeListOther;
-    private LinearLayout homePage;
-    private View mask;
-    private View panel;
-    private boolean drawerOpen = false;
-    private float edgeDownX = 0;
-    private boolean edgeDragging = false;
-    private FrameLayout overlayLayer;
+    private static class LogRow {
+        long t;
+        int lv;
+        String msg;
 
-    private ValueCallback<Uri[]> fileCallback;
-    private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService pool = Executors.newFixedThreadPool(32);
+        LogRow(int lv, String msg) {
+            this.t = System.currentTimeMillis();
+            this.lv = lv;
+            this.msg = msg;
+        }
+    }
+
+    private static class Tab {
+        LinearLayout root;
+        IconView icon;
+        TextView label;
+    }
 
     private final List<Node> nodes = new ArrayList<>();
+    private final List<LogRow> logs = new ArrayList<>();
+    private final Set<String> probed = new LinkedHashSet<>();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService pool = Executors.newFixedThreadPool(24);
+
     private String base = "";
     private boolean scanning = false;
     private String myIpCache = null;
+    private int connState = ST_OFF;
+    private int filter = 0;
+    private int probedCount = 0;
+    private boolean wantServer = false;
 
-    // ---------------- 基础工具 ----------------
+    private FrameLayout root;
+    private View[] pages = new View[4];
+    private Tab[] tabs = new Tab[4];
+    private int tabIndex = 0;
+    private View tabBar;
+    private TextView headerTitle;
+    private TextView headerSub;
+    private FrameLayout filesPage;
+    private WebView web;
+    private ValueCallback<Uri[]> fileCallback;
 
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    private View panel;
+    private View mask;
+    private boolean drawerOpen = false;
+    private TextView drawerStatus;
+    private TextView drawerSub;
+    private TextView drawerServerSub;
+    private Widgets.PulseDot drawerDot;
+
+    private FrameLayout overlayLayer;
+
+    private WorldTree heroTree;
+    private TextView heroStatus;
+    private TextView heroName;
+    private TextView heroIp;
+    private TextView statA;
+    private TextView statB;
+    private TextView statC;
+    private TextView goBtn;
+    private LinearLayout homeList;
+    private TextView homeCount;
+
+    private WorldTree stageTree;
+    private TextView stageTitle;
+    private TextView stageSub;
+    private TextView scanTitle;
+    private TextView scanSub;
+    private LinearLayout nodesList;
+    private TextView nodesCount;
+
+    private WorldTree logTree;
+    private LinearLayout logList;
+    private ScrollView logScroll;
+    private LinearLayout filterRow;
+
+    private TextView aboutNodes;
+    private TextView aboutPerm;
+    private boolean permOk = false;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        if (Build.VERSION.SDK_INT >= 21) {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            getWindow().setStatusBarColor(Color.TRANSPARENT);
+        }
+        getWindow().setNavigationBarColor(Ui.BG2);
+        loadNodes();
+        buildUi();
+        log(1, "地脉直连 v" + VERSION + " 启动");
+
+        String last = prefs().getString("last_base", "");
+        String sess = prefs().getString("session", "");
+        if (!last.isEmpty() && !sess.isEmpty()) {
+            tryAutoLogin(last, sess);
+        } else {
+            if (!last.isEmpty() && findNode(last) == null) {
+                nodes.add(new Node(normalize(last)));
+                saveNodes();
+            }
+            renderNodes();
+            updateHome();
+            ui.postDelayed(this::discover, 260);
+        }
+    }
+
+    // ---------------- 基础 ----------------
+
+    private int dp(float v) {
+        return Ui.dpi(this, v);
+    }
+
+    private int statusBarHeight() {
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        int h = id > 0 ? getResources().getDimensionPixelSize(id) : dp(24);
+        return h + dp(2);
+    }
+
+    private void press(View v) {
+        v.setOnTouchListener((view, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(90).start();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(140).start();
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
     }
 
     private SharedPreferences prefs() {
         return getSharedPreferences("leyline", MODE_PRIVATE);
     }
 
-    private TextView tv(String text, int sp, int color) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        return t;
+    private String sess() {
+        return prefs().getString("session", "");
     }
 
-    private GradientDrawable round(int color, int radiusDp, int strokeColor) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(dp(radiusDp));
-        if (strokeColor != 0) g.setStroke(dp(1), strokeColor);
-        return g;
+    private LinearLayout colBox() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
     }
 
-    private Button iconBtn(String label, int sp) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(sp);
-        b.setTextColor(C_TEXT);
-        b.setBackgroundColor(0x00000000);
-        b.setPadding(dp(10), 0, dp(10), 0);
-        b.setMinWidth(dp(46));
-        b.setMinimumWidth(dp(46));
-        b.setAllCaps(false);
+    private LinearLayout rowBox() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        return l;
+    }
+
+    private LinearLayout.LayoutParams top(int t) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MP, WC);
+        p.topMargin = dp(t);
+        return p;
+    }
+
+    private FrameLayout iconButton(int type, final Runnable r) {
+        FrameLayout f = new FrameLayout(this);
+        f.setBackground(Ui.round(this, Ui.SURF, dp(11), Ui.LINE, dp(1)));
+        IconView ic = new IconView(this, type, Ui.MUTED);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(dp(19), dp(19));
+        p.gravity = Gravity.CENTER;
+        f.addView(ic, p);
+        f.setOnClickListener(v -> r.run());
+        press(f);
+        return f;
+    }
+
+    private View iconSquare(int type, int sizeDp, int color) {
+        FrameLayout f = new FrameLayout(this);
+        f.setBackground(Ui.round(this, Ui.JADE_DIM, dp(sizeDp * 0.3f), Ui.LINE_STRONG, 0));
+        IconView ic = new IconView(this, type, color);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(dp(sizeDp * 0.5f), dp(sizeDp * 0.5f));
+        p.gravity = Gravity.CENTER;
+        f.addView(ic, p);
+        return f;
+    }
+
+    private TextView primaryButton(String text, final Runnable r) {
+        TextView b = Ui.tv(this, text, 14.5f, Ui.INK, Ui.BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(0, dp(15), 0, dp(15));
+        b.setBackground(Ui.round(this, Ui.JADE, dp(15), 0, 0));
+        b.setOnClickListener(v -> r.run());
+        press(b);
         return b;
     }
 
-    private LinearLayout.LayoutParams wrapLP(int topMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(topMargin);
-        return lp;
+    private View pageHead(String title, String sub, View right) {
+        LinearLayout head = rowBox();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(0, dp(6), 0, dp(14));
+        LinearLayout col = colBox();
+        col.addView(Ui.tv(this, title, 19, Ui.TEXT, Ui.BOLD));
+        TextView s = Ui.tv(this, sub, 11.5f, Ui.MUTED, Ui.SANS);
+        s.setPadding(0, dp(1), 0, 0);
+        col.addView(s);
+        head.addView(col, new LinearLayout.LayoutParams(0, WC, 1f));
+        if (right != null) head.addView(right);
+        return head;
     }
 
-    // ---------------- 入口 ----------------
+    private TextView chip(String label, boolean on, final int value) {
+        TextView t = Ui.tv(this, label, 11.5f, on ? Ui.JADE : Ui.MUTED, on ? Ui.MED : Ui.SANS);
+        t.setPadding(dp(12), dp(6), dp(12), dp(6));
+        t.setBackground(Ui.round(this, on ? Ui.JADE_DIM : Ui.SURF, dp(99),
+                on ? Ui.LINE_STRONG : Ui.LINE, dp(1)));
+        t.setOnClickListener(v -> {
+            filter = value;
+            renderFilter();
+            renderLogs();
+        });
+        return t;
+    }
 
-    @Override
-    protected void onCreate(Bundle saved) {
-        super.onCreate(saved);
-        loadNodes();
-        buildUi();
-        String last = prefs().getString("last_base", "");
-        String sess = prefs().getString("session", "");
-        if (!last.isEmpty() && !sess.isEmpty()) {
-            tryAutoLogin(last, sess);
-        } else {
-            if (!last.isEmpty() && !hasNode(last)) addNode(last);
-            updateTitle();
-            ui.postDelayed(this::discover, 250);
-        }
+    private View emptyHint() {
+        TextView e = Ui.tv(this, "还没有节点。点右上角扫描，或手动填地址。", 12, Ui.DIM, Ui.SANS);
+        e.setPadding(dp(4), dp(8), dp(4), dp(10));
+        return e;
     }
 
     // ---------------- 界面骨架 ----------------
 
     private void buildUi() {
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(C_BG);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Ui.BG);
 
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout col = colBox();
+        col.addView(buildHeader(), new LinearLayout.LayoutParams(MP, WC));
+        FrameLayout contentHost = new FrameLayout(this);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(C_BAR);
-        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        pages[0] = buildHome();
+        pages[1] = buildNodes();
+        pages[2] = buildLog();
+        pages[3] = buildAbout();
+        for (View v : pages) {
+            contentHost.addView(v, new FrameLayout.LayoutParams(MP, MP));
+        }
 
-        Button menuBtn = iconBtn("☰", 20);
-        menuBtn.setOnClickListener(v -> openDrawer());
-        bar.addView(menuBtn);
+        col.addView(contentHost, new LinearLayout.LayoutParams(MP, 0, 1f));
+        root.addView(col, new FrameLayout.LayoutParams(MP, MP));
 
-        titleText = tv("未连接", 14, C_TEXT);
-        titleText.setSingleLine(true);
-        titleText.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        titleText.setGravity(Gravity.CENTER);
-        bar.addView(titleText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button reload = iconBtn("⟳", 19);
-        reload.setOnClickListener(v -> onRefresh());
-        bar.addView(reload);
-
-        page.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        FrameLayout content = new FrameLayout(this);
-
-        web = new WebView(this);
-        setupWeb();
-        web.setVisibility(View.GONE);
-        content.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        homePage = buildHomeShell();
-        content.addView(homePage, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        page.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        tabBar = buildTabs();
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(MP, WC);
+        tlp.gravity = Gravity.BOTTOM;
+        tlp.leftMargin = dp(14);
+        tlp.rightMargin = dp(14);
+        tlp.bottomMargin = dp(16);
+        root.addView(tabBar, tlp);
 
         mask = new View(this);
         mask.setBackgroundColor(0x99000000);
         mask.setVisibility(View.GONE);
         mask.setOnClickListener(v -> closeDrawer());
-        root.addView(mask, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(mask, new FrameLayout.LayoutParams(MP, MP));
 
         panel = buildDrawer();
-        int pw = (int) (getResources().getDisplayMetrics().widthPixels * 0.78f);
-        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(pw, ViewGroup.LayoutParams.MATCH_PARENT);
+        int pw = (int) (getResources().getDisplayMetrics().widthPixels * 0.80f);
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(pw, MP);
         plp.gravity = Gravity.START;
         panel.setVisibility(View.GONE);
         root.addView(panel, plp);
-
-        View edge = new View(this);
-        edge.setBackgroundColor(0x00000000);
-        FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(18), ViewGroup.LayoutParams.MATCH_PARENT);
-        elp.gravity = Gravity.START;
-        edge.setOnTouchListener((v, e) -> {
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    edgeDownX = e.getRawX();
-                    edgeDragging = true;
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (edgeDragging && e.getRawX() - edgeDownX > dp(36)) {
-                        edgeDragging = false;
-                        openDrawer();
-                    }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    edgeDragging = false;
-                    return true;
-                default:
-                    return false;
-            }
-        });
-        root.addView(edge, elp);
 
         overlayLayer = new FrameLayout(this);
         overlayLayer.setBackgroundColor(0x99000000);
         overlayLayer.setVisibility(View.GONE);
         overlayLayer.setOnClickListener(v -> hideOverlay());
-        root.addView(overlayLayer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(overlayLayer, new FrameLayout.LayoutParams(MP, MP));
 
         setContentView(root);
+        setTab(0);
+        updateHome();
+        updateStage();
+        updateDrawer();
     }
 
-    private LinearLayout buildHomeShell() {
-        LinearLayout holder = new LinearLayout(this);
-        holder.setOrientation(LinearLayout.VERTICAL);
+    private View buildHeader() {
+        LinearLayout head = colBox();
+        head.setBackgroundColor(Ui.BG);
 
+        View statusPad = new View(this);
+        head.addView(statusPad, new LinearLayout.LayoutParams(MP, statusBarHeight()));
+
+        LinearLayout bar = rowBox();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(18), dp(8), dp(12), dp(14));
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.mipmap.ic_launcher);
+        bar.addView(logo, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        LinearLayout brand = colBox();
+        headerTitle = Ui.tv(this, "地脉直连", 21, Ui.TEXT, Ui.BOLD);
+        headerSub = Ui.tv(this, "LEYLINE · VOIDCLOUD", 11, Ui.MUTED, Ui.MONO);
+        headerSub.setLetterSpacing(0.07f);
+        headerSub.setPadding(0, dp(2), 0, 0);
+        brand.addView(headerTitle);
+        brand.addView(headerSub);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, WC, 1f);
+        blp.leftMargin = dp(12);
+        bar.addView(brand, blp);
+
+        bar.addView(iconButton(IconView.REFRESH, this::onRefresh),
+                new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        mlp.leftMargin = dp(8);
+        bar.addView(iconButton(IconView.MENU, this::openDrawer), mlp);
+        head.addView(bar);
+
+        View line = new View(this);
+        line.setBackgroundColor(Ui.LINE);
+        head.addView(line, new LinearLayout.LayoutParams(MP, dp(1)));
+        return head;
+    }
+
+    private void updateHeader() {
+        if (headerTitle == null) return;
+        String[] titles = {"地脉直连", "节点", "诊断日志", "关于"};
+        String[] subs = {"LEYLINE · VOIDCLOUD", "局域网中的地脉", "leyline_diag.txt",
+                "VOIDCLOUD v" + VERSION};
+        int i = Math.max(0, Math.min(3, tabIndex));
+        headerTitle.setText(titles[i]);
+        headerSub.setText(subs[i]);
+    }
+
+    private View buildHome() {
         ScrollView sc = new ScrollView(this);
-        sc.setBackgroundColor(C_BG);
         sc.setFillViewport(true);
+        sc.setBackgroundColor(Ui.BG);
 
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(16), dp(18), dp(28));
+        LinearLayout box = colBox();
+        box.setPadding(dp(18), dp(14), dp(18), dp(110));
 
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.VERTICAL);
-        head.setBackground(round(C_CARD, 16, C_LINE));
-        head.setPadding(dp(18), dp(16), dp(18), dp(16));
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(Ui.grad(this, Ui.SURF2, Ui.SURF, dp(26), Ui.LINE_STRONG, dp(1)));
+        card.addView(new Widgets.Glow(this, Ui.JADE), new FrameLayout.LayoutParams(MP, MP));
 
-        TextView t1 = tv("地脉节点", 20, C_TEXT);
-        head.addView(t1);
+        LinearLayout body = colBox();
+        body.setPadding(dp(18), dp(10), dp(18), dp(16));
 
-        statusLine = tv("正在寻找…", 12, C_DIM);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(6);
-        head.addView(statusLine, slp);
+        heroTree = new WorldTree(this);
+        body.addView(heroTree, new LinearLayout.LayoutParams(MP, dp(186)));
 
-        box.addView(head, wrapLP(0));
+        heroStatus = Ui.tv(this, "未连接 · STANDBY", 11.5f, Ui.MUTED, Ui.MONO);
+        heroStatus.setGravity(Gravity.CENTER);
+        heroStatus.setLetterSpacing(0.12f);
+        body.addView(heroStatus, top(2));
 
-        box.addView(sectionTitle("本机地脉"), wrapLP(20));
-        nodeListLocal = new LinearLayout(this);
-        nodeListLocal.setOrientation(LinearLayout.VERTICAL);
-        box.addView(nodeListLocal, wrapLP(8));
+        heroName = Ui.tv(this, "无主节点", 22, Ui.TEXT, Ui.BOLD);
+        heroName.setGravity(Gravity.CENTER);
+        body.addView(heroName, top(4));
 
-        box.addView(sectionTitle("局域网中的其他地脉"), wrapLP(20));
-        nodeListOther = new LinearLayout(this);
-        nodeListOther.setOrientation(LinearLayout.VERTICAL);
-        box.addView(nodeListOther, wrapLP(8));
+        heroIp = Ui.tv(this, "等待地脉应答", 12, Ui.MUTED, Ui.MONO);
+        heroIp.setGravity(Gravity.CENTER);
+        body.addView(heroIp, top(2));
 
-        LinearLayout acts = new LinearLayout(this);
-        acts.setOrientation(LinearLayout.HORIZONTAL);
+        View topLine = new View(this);
+        topLine.setBackgroundColor(Ui.LINE);
+        body.addView(topLine, top(14));
 
-        Button find = new Button(this);
-        find.setText("重新寻找");
-        find.setAllCaps(false);
-        find.setTextSize(13);
-        find.setTextColor(C_BG);
-        find.setBackground(round(C_ACCENT, 12, 0));
-        find.setOnClickListener(v -> discover());
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, dp(44), 1f);
-        flp.rightMargin = dp(10);
-        acts.addView(find, flp);
+        statA = statValue("0");
+        statB = statValue("—");
+        statC = statValue("—");
+        LinearLayout stats = rowBox();
+        stats.setGravity(Gravity.CENTER_VERTICAL);
+        stats.setPadding(0, dp(12), 0, 0);
+        stats.addView(statColumn(statA, "节点"));
+        stats.addView(statDivider());
+        stats.addView(statColumn(statB, "文件"));
+        stats.addView(statDivider());
+        stats.addView(statColumn(statC, "在线"));
+        body.addView(stats);
 
-        Button manual = new Button(this);
-        manual.setText("手动地址");
-        manual.setAllCaps(false);
-        manual.setTextSize(13);
-        manual.setTextColor(C_ACCENT);
-        manual.setBackground(round(0x00000000, 12, C_LINE));
-        manual.setOnClickListener(v -> showManualOverlay());
-        acts.addView(manual, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        card.addView(body, new FrameLayout.LayoutParams(MP, WC));
+        box.addView(card, new LinearLayout.LayoutParams(MP, WC));
 
-        box.addView(acts, wrapLP(22));
+        goBtn = primaryButton("寻找地脉节点", () -> {
+            if (base.isEmpty()) discover();
+            else showFiles();
+        });
+        box.addView(goBtn, top(12));
 
-        TextView tip = tv("点一个节点就能进去；切换节点、断开连接在左上角菜单里。", 11, C_DIM);
-        tip.setLineSpacing(dp(3), 1f);
-        box.addView(tip, wrapLP(14));
+        LinearLayout sec = rowBox();
+        sec.setGravity(Gravity.CENTER_VERTICAL);
+        sec.setPadding(0, dp(20), 0, dp(8));
+        sec.addView(Ui.tv(this, "地脉节点", 15, Ui.TEXT, Ui.BOLD),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        homeCount = Ui.tv(this, "0 个", 11, Ui.MUTED, Ui.MONO);
+        sec.addView(homeCount);
+        box.addView(sec);
 
-        sc.addView(box, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        holder.addView(sc, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return holder;
+        homeList = colBox();
+        box.addView(homeList);
+
+        sc.addView(box, new ScrollView.LayoutParams(MP, WC));
+        return sc;
     }
 
-    private TextView sectionTitle(String s) {
-        return tv(s, 13, C_ACCENT);
+    private TextView statValue(String s) {
+        TextView t = Ui.tv(this, s, 17, Ui.TEXT, Ui.MONO);
+        t.setGravity(Gravity.CENTER);
+        return t;
+    }
+
+    private View statColumn(TextView value, String label) {
+        LinearLayout c = colBox();
+        c.setGravity(Gravity.CENTER);
+        c.addView(value);
+        TextView l = Ui.tv(this, label, 10, Ui.MUTED, Ui.SANS);
+        l.setGravity(Gravity.CENTER);
+        l.setPadding(0, dp(2), 0, 0);
+        c.addView(l);
+        c.setLayoutParams(new LinearLayout.LayoutParams(0, WC, 1f));
+        return c;
+    }
+
+    private View statDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(Ui.LINE);
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(1), dp(26)));
+        return v;
+    }
+
+    private View buildNodes() {
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        sc.setBackgroundColor(Ui.BG);
+        LinearLayout box = colBox();
+        box.setPadding(dp(18), dp(10), dp(18), dp(110));
+
+        LinearLayout banner = rowBox();
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(dp(13), dp(11), dp(13), dp(11));
+        banner.setBackground(Ui.grad(this, 0x1A3BE0A0, Ui.SURF, dp(15), Ui.LINE_STRONG, dp(1)));
+
+        FrameLayout scanIc = new FrameLayout(this);
+        scanIc.setBackground(Ui.circle(Ui.JADE_DIM));
+        IconView si = new IconView(this, IconView.SCAN, Ui.JADE);
+        FrameLayout.LayoutParams sip = new FrameLayout.LayoutParams(dp(17), dp(17));
+        sip.gravity = Gravity.CENTER;
+        scanIc.addView(si, sip);
+        banner.addView(scanIc, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+        LinearLayout bCol = colBox();
+        scanTitle = Ui.tv(this, "待机中", 13.5f, Ui.TEXT, Ui.BOLD);
+        scanSub = Ui.tv(this, "点右上角开始扫描", 11, Ui.MUTED, Ui.SANS);
+        bCol.addView(scanTitle);
+        bCol.addView(scanSub, top(2));
+        LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(0, WC, 1f);
+        bclp.leftMargin = dp(12);
+        banner.addView(bCol, bclp);
+        box.addView(banner);
+
+        LinearLayout stage = rowBox();
+        stage.setGravity(Gravity.CENTER_VERTICAL);
+        stage.setPadding(dp(10), dp(8), dp(14), dp(8));
+        stage.setBackground(Ui.grad(this, 0x143BE0A0, Ui.SURF, dp(18), Ui.LINE_STRONG, dp(1)));
+        stageTree = new WorldTree(this);
+        stage.addView(stageTree, new LinearLayout.LayoutParams(dp(76), dp(76)));
+        LinearLayout sCol = colBox();
+        sCol.addView(Ui.tv(this, "地脉链路", 13.5f, Ui.TEXT, Ui.BOLD));
+        stageTitle = Ui.tv(this, "尚未接入", 12, Ui.MUTED, Ui.SANS);
+        stageSub = Ui.tv(this, "扫描到节点后点一下就能接上", 11, Ui.DIM, Ui.SANS);
+        sCol.addView(stageTitle, top(2));
+        sCol.addView(stageSub, top(2));
+        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(0, WC, 1f);
+        sclp.leftMargin = dp(6);
+        stage.addView(sCol, sclp);
+        box.addView(stage, top(12));
+
+        LinearLayout sec = rowBox();
+        sec.setGravity(Gravity.CENTER_VERTICAL);
+        sec.setPadding(0, dp(18), 0, dp(8));
+        sec.addView(Ui.tv(this, "全部节点", 15, Ui.TEXT, Ui.BOLD),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        nodesCount = Ui.tv(this, "0 个", 11, Ui.MUTED, Ui.MONO);
+        sec.addView(nodesCount);
+        box.addView(sec);
+
+        nodesList = colBox();
+        box.addView(nodesList);
+
+        LinearLayout manual = rowBox();
+        manual.setGravity(Gravity.CENTER_VERTICAL);
+        manual.setPadding(dp(14), dp(12), dp(14), dp(12));
+        manual.setBackground(Ui.round(this, Ui.SURF, dp(15), Ui.LINE, dp(1)));
+        manual.addView(iconSquare(IconView.PLUS, 34, Ui.JADE));
+        LinearLayout mCol = colBox();
+        mCol.addView(Ui.tv(this, "手动添加地址", 12.5f, Ui.TEXT, Ui.MED));
+        mCol.addView(Ui.tv(this, "对方没被扫到时用", 10.5f, Ui.MUTED, Ui.SANS));
+        LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(0, WC, 1f);
+        mclp.leftMargin = dp(11);
+        manual.addView(mCol, mclp);
+        manual.addView(new IconView(this, IconView.CHEV, Ui.DIM),
+                new LinearLayout.LayoutParams(dp(15), dp(15)));
+        manual.setOnClickListener(v -> showManualOverlay());
+        box.addView(manual, top(12));
+
+        sc.addView(box, new ScrollView.LayoutParams(MP, WC));
+        return sc;
+    }
+
+    private View buildLog() {
+        LinearLayout page = colBox();
+        page.setPadding(dp(18), dp(10), dp(18), dp(92));
+
+        LinearLayout topRow = rowBox();
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.setPadding(0, 0, 0, dp(10));
+        topRow.addView(Ui.tv(this, "实时状态", 11, Ui.MUTED, Ui.MONO),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        FrameLayout mini = new FrameLayout(this);
+        logTree = new WorldTree(this);
+        mini.addView(logTree, new FrameLayout.LayoutParams(dp(36), dp(36)));
+        topRow.addView(mini, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        page.addView(topRow);
+
+        filterRow = rowBox();
+        filterRow.setPadding(0, 0, 0, dp(12));
+        page.addView(filterRow);
+
+        logScroll = new ScrollView(this);
+        logScroll.setBackground(Ui.round(this, Ui.LOG_BG, dp(15), Ui.LINE, dp(1)));
+        logList = colBox();
+        logList.setPadding(dp(11), dp(10), dp(11), dp(12));
+        logScroll.addView(logList, new ScrollView.LayoutParams(MP, WC));
+
+        page.addView(logScroll, new LinearLayout.LayoutParams(MP, 0, 1f));
+
+        TextView tip = Ui.tv(this, "日志只写本机，不上传。", 10.5f, Ui.DIM, Ui.SANS);
+        tip.setGravity(Gravity.CENTER);
+        tip.setPadding(0, dp(10), 0, dp(4));
+        page.addView(tip);
+        return page;
+    }
+
+    private View buildAbout() {
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        sc.setBackgroundColor(Ui.BG);
+        LinearLayout box = colBox();
+        box.setPadding(dp(18), dp(4), dp(18), dp(110));
+
+        LinearLayout hero = colBox();
+        hero.setGravity(Gravity.CENTER);
+        hero.setPadding(0, dp(18), 0, dp(6));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.mipmap.ic_launcher);
+        hero.addView(logo, new LinearLayout.LayoutParams(dp(92), dp(92)));
+        hero.addView(Ui.tv(this, "地脉直连", 21, Ui.TEXT, Ui.BOLD), top(14));
+        TextView ver = Ui.tv(this, "VOIDCLOUD v" + VERSION + " · LEYLINE", 11, Ui.MUTED, Ui.MONO);
+        ver.setLetterSpacing(0.06f);
+        hero.addView(ver, top(3));
+        TextView desc = Ui.tv(this, "把手机变成只认专属客户端的局域网文件站。\n只走局域网，不出公网。", 12.5f, Ui.MUTED, Ui.SANS);
+        desc.setGravity(Gravity.CENTER);
+        desc.setLineSpacing(dp(3), 1f);
+        hero.addView(desc, top(12));
+        box.addView(hero);
+
+        LinearLayout list = colBox();
+        list.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
+        list.addView(aboutRow(IconView.LINK, "协议", "Leyline v2"));
+        list.addView(aboutDivider());
+        list.addView(aboutRow(IconView.NODE, "端口", "8080"));
+        aboutNodes = Ui.tv(this, "0 个", 11.5f, Ui.MUTED, Ui.MONO);
+        list.addView(aboutRowValue(IconView.SCAN, "已知节点", aboutNodes));
+list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
+        list.addView(aboutDivider());
+        aboutPerm = Ui.tv(this, "未授予", 11.5f, Ui.GOLD, Ui.MONO);
+        list.addView(aboutRowValue(IconView.LOCK, "存储权限", aboutPerm));
+        list.addView(aboutDivider());
+        list.addView(aboutRow(IconView.INFO, "开源仓库", "github/leyline-repo"));
+        box.addView(list, top(22));
+
+        TextView foot = Ui.tv(this, "世界树之下，所有相遇都算数。", 10.5f, Ui.DIM, Ui.SANS);
+        foot.setGravity(Gravity.CENTER);
+        foot.setPadding(0, dp(26), 0, dp(10));
+        box.addView(foot);
+
+        sc.addView(box, new ScrollView.LayoutParams(MP, WC));
+        return sc;
+    }
+
+    private View aboutRow(int icon, String key, String value) {
+        TextView v = Ui.tv(this, value, 11.5f, Ui.MUTED, Ui.MONO);
+        return aboutRowValue(icon, key, v);
+    }
+
+    private View aboutRowValue(int icon, String key, View value) {
+        LinearLayout row = rowBox();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.addView(iconSquare(icon, 30, Ui.JADE));
+        TextView k = Ui.tv(this, key, 13, Ui.TEXT, Ui.MED);
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0, WC, 1f);
+        klp.leftMargin = dp(11);
+        row.addView(k, klp);
+        row.addView(value);
+        row.addView(new IconView(this, IconView.CHEV, Ui.DIM),
+                new LinearLayout.LayoutParams(dp(14), dp(14)));
+        return row;
+    }
+
+    private View aboutDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(Ui.LINE);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MP, dp(1));
+        p.leftMargin = dp(14);
+        p.rightMargin = dp(14);
+        v.setLayoutParams(p);
+        return v;
+    }
+
+    private View buildTabs() {
+        LinearLayout bar = rowBox();
+        bar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        bar.setBackground(Ui.round(this, 0xF50C1913, dp(30), Ui.LINE_STRONG, dp(1)));
+        bar.setElevation(dp(12));
+
+        String[] names = {"主页", "节点", "日志", "我的"};
+        int[] icons = {IconView.HOME, IconView.NODE, IconView.LOG, IconView.USER};
+
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            Tab tab = new Tab();
+            tab.root = colBox();
+            tab.root.setGravity(Gravity.CENTER);
+            tab.root.setPadding(dp(4), dp(9), dp(4), dp(7));
+            tab.icon = new IconView(this, icons[i], Ui.DIM);
+            tab.label = Ui.tv(this, names[i], 10.5f, Ui.DIM, Ui.MED);
+            tab.label.setPadding(0, dp(3), 0, 0);
+            tab.root.addView(tab.icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
+            tab.root.addView(tab.label);
+            tab.root.setOnClickListener(v -> setTab(idx));
+            tabs[i] = tab;
+            bar.addView(tab.root, new LinearLayout.LayoutParams(0, WC, 1f));
+        }
+        return bar;
+    }
+
+    private void setTab(int i) {
+        boolean changed = tabIndex != i;
+        tabIndex = i;
+        for (int k = 0; k < 4; k++) {
+            boolean on = k == i;
+            if (on) {
+                pages[k].setVisibility(View.VISIBLE);
+                if (changed) {
+                    pages[k].setAlpha(0f);
+                    pages[k].setTranslationY(dp(12));
+                    pages[k].animate().alpha(1f).translationY(0f).setDuration(260).start();
+                }
+            } else {
+                pages[k].setVisibility(View.GONE);
+            }
+            tabs[k].icon.setColor(on ? Ui.JADE : Ui.DIM);
+            tabs[k].label.setTextColor(on ? Ui.JADE : Ui.DIM);
+            tabs[k].root.setBackground(on
+                    ? Ui.round(this, Ui.JADE_DIM, dp(22), Ui.LINE_STRONG, 0) : null);
+            if (on) {
+                tabs[k].root.setScaleX(0.92f);
+                tabs[k].root.setScaleY(0.92f);
+                tabs[k].root.animate().scaleX(1f).scaleY(1f).setDuration(220).start();
+            }
+        }
+        if (i == 2) {
+            renderFilter();
+            renderLogs();
+        }
+        updateHeader();
+        hideFiles();
+        updateStage();
+        updateHome();
+        updateDrawer();
     }
 
     // ---------------- 抽屉 ----------------
 
     private View buildDrawer() {
-        LinearLayout holder = new LinearLayout(this);
-        holder.setOrientation(LinearLayout.VERTICAL);
-        holder.setBackgroundColor(0xFF101C15);
+        LinearLayout holder = colBox();
+        holder.setBackgroundColor(0xFF0C1A15);
 
-        ScrollView sc = new ScrollView(this);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout head = colBox();
+        head.setPadding(dp(22), dp(54), dp(22), dp(18));
+        head.setBackground(Ui.grad(this, 0x223BE0A0, 0xFF0C1A15, 0, 0, 0));
 
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(18), dp(30), dp(18), dp(20));
-
-        android.widget.ImageView logo = new android.widget.ImageView(this);
+        ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher);
-        logo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
-        head.addView(logo, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        head.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        head.addView(Ui.tv(this, "地脉直连", 16, Ui.TEXT, Ui.BOLD), top(10));
+        drawerSub = Ui.tv(this, "LEYLINE · v" + VERSION, 10.5f, Ui.MUTED, Ui.MONO);
+        head.addView(drawerSub, top(2));
 
-        LinearLayout headCol = new LinearLayout(this);
-        headCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        hlp.leftMargin = dp(12);
-        TextView appName = tv("地脉直连", 19, C_TEXT);
-        TextView appSub = tv("Leyline · v" + VERSION, 11, C_DIM);
-        headCol.addView(appName);
-        headCol.addView(appSub);
-        head.addView(headCol, hlp);
+        LinearLayout st = rowBox();
+        st.setGravity(Gravity.CENTER_VERTICAL);
+        st.setPadding(0, dp(8), 0, 0);
+        drawerDot = new Widgets.PulseDot(this, Ui.DIM);
+        st.addView(drawerDot, new LinearLayout.LayoutParams(dp(14), dp(14)));
+        drawerStatus = Ui.tv(this, "未连接", 11, Ui.MUTED, Ui.MED);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(WC, WC);
+        stlp.leftMargin = dp(6);
+        st.addView(drawerStatus, stlp);
+        head.addView(st);
+        holder.addView(head);
 
-        box.addView(head);
+        LinearLayout menu = colBox();
+        menu.setPadding(dp(12), dp(4), dp(12), 0);
 
-        box.addView(drawerItem("⌂", "主页", "节点列表与连接状态", v -> goHome()));
+        TextView[] serverSub = new TextView[1];
+        menu.addView(drawerItemEx(IconView.SCAN, "本机节点", "未开启 · 点一下让手机自己当节点",
+                this::toggleServer, ServerService.isRunning(), serverSub));
+        drawerServerSub = serverSub[0];
 
-        box.addView(drawerItem("◎", "切换节点", "本机与局域网里的地脉", v -> showNodeListOverlay()));
+        menu.addView(drawerItem(IconView.REFRESH, "扫描局域网", "找找同网段里的其他地脉", this::discover, false));
+        menu.addView(drawerItem(IconView.PLUS, "手动地址", "对方没被扫到的时候", this::showManualOverlay, false));
+        menu.addView(drawerItem(IconView.LINK, "进入文件站", "打开这台节点的页面", this::showFiles, false));
 
-        box.addView(drawerItem("＋", "手动地址", "对方没被扫到的时候", v -> showManualOverlay()));
+        View line = new View(this);
+        line.setBackgroundColor(Ui.LINE);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(MP, dp(1));
+        llp.leftMargin = dp(12);
+        llp.rightMargin = dp(12);
+        llp.topMargin = dp(8);
+        llp.bottomMargin = dp(8);
+        line.setLayoutParams(llp);
+        menu.addView(line);
 
-        box.addView(drawerItem("⏻", "断开连接", "清掉会话，回到主页", v -> disconnect()));
+        menu.addView(drawerItem(IconView.X, "断开连接", "清掉会话，回到主页", this::disconnect, false));
 
-        box.addView(divider());
+        holder.addView(menu, new LinearLayout.LayoutParams(MP, 0, 1f));
 
-        box.addView(drawerItem("❤", "诊断日志", "leyline_diag.txt", v -> showDiag()));
-
-        box.addView(drawerItem("ℹ", "关于", "地脉直连 · 局域网私有通道", v -> showAbout()));
-
-        TextView foot = tv("只走局域网，不出公网。", 10, 0xFF3E5346);
-        foot.setPadding(dp(20), dp(24), dp(20), dp(24));
-        box.addView(foot);
-
-        sc.addView(box);
-        holder.addView(sc, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView foot = Ui.tv(this, "只走局域网，不出公网。", 10, 0xFF3E5346, Ui.SANS);
+        foot.setPadding(dp(22), dp(14), dp(22), dp(20));
+        holder.addView(foot);
         return holder;
     }
 
-    private View divider() {
-        View v = new View(this);
-        v.setBackgroundColor(C_LINE);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-        lp.leftMargin = dp(18);
-        lp.rightMargin = dp(18);
-        lp.topMargin = dp(8);
-        lp.bottomMargin = dp(8);
-        v.setLayoutParams(lp);
-        return v;
+    private View drawerItem(int icon, String title, String sub, final Runnable r, boolean active) {
+        return drawerItemEx(icon, title, sub, r, active, null);
     }
 
-    private View drawerItem(String icon, String title, String sub, View.OnClickListener click) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+    private View drawerItemEx(int icon, String title, String sub, final Runnable r,
+                              boolean active, TextView[] outSub) {
+        LinearLayout row = rowBox();
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(20), dp(14), dp(20), dp(14));
+        row.setPadding(dp(13), dp(11), dp(13), dp(11));
+        row.setBackground(Ui.round(this, active ? Ui.JADE_DIM : 0x00000000, dp(12), 0, 0));
 
-        TextView ic = tv(icon, 17, C_ACCENT);
-        ic.setGravity(Gravity.CENTER);
-        row.addView(ic, new LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout icBox = new FrameLayout(this);
+        IconView ic = new IconView(this, icon, active ? Ui.JADE : Ui.MUTED);
+        FrameLayout.LayoutParams ip = new FrameLayout.LayoutParams(dp(18), dp(18));
+        ip.gravity = Gravity.CENTER;
+        icBox.addView(ic, ip);
+        row.addView(icBox, new LinearLayout.LayoutParams(dp(24), dp(24)));
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        clp.leftMargin = dp(10);
-        TextView t = tv(title, 15, C_TEXT);
-        col.addView(t);
-        if (sub != null) {
-            TextView s = tv(sub, 11, C_DIM);
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            slp.topMargin = dp(2);
-            col.addView(s, slp);
-        }
+        LinearLayout col = colBox();
+        col.addView(Ui.tv(this, title, 13, Ui.TEXT, Ui.MED));
+        TextView s = Ui.tv(this, sub, 10, Ui.DIM, Ui.SANS);
+        s.setPadding(0, dp(1), 0, 0);
+        col.addView(s);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WC, 1f);
+        clp.leftMargin = dp(11);
         row.addView(col, clp);
+        if (outSub != null && outSub.length > 0) outSub[0] = s;
 
         row.setOnClickListener(v -> {
             closeDrawer();
-            ui.postDelayed(() -> click.onClick(v), 170);
+            ui.postDelayed(r, 160);
         });
         return row;
     }
@@ -431,13 +884,15 @@ public class MainActivity extends Activity {
     private void openDrawer() {
         if (drawerOpen) return;
         drawerOpen = true;
-        int w = panel.getWidth() > 0 ? panel.getWidth() : (int) (getResources().getDisplayMetrics().widthPixels * 0.78f);
+        int w = panel.getWidth() > 0 ? panel.getWidth()
+                : (int) (getResources().getDisplayMetrics().widthPixels * 0.80f);
         panel.setVisibility(View.VISIBLE);
         panel.setTranslationX(-w);
         mask.setVisibility(View.VISIBLE);
         mask.setAlpha(0f);
         panel.animate().translationX(0f).setDuration(220).start();
         mask.animate().alpha(1f).setDuration(220).start();
+        updateDrawer();
     }
 
     private void closeDrawer() {
@@ -450,198 +905,428 @@ public class MainActivity extends Activity {
                 .withEndAction(() -> mask.setVisibility(View.GONE)).start();
     }
 
-    // ---------------- 主页节点列表 ----------------
-
-    private void refreshNodes() {
-        if (nodeListLocal == null) return;
-        nodeListLocal.removeAllViews();
-        nodeListOther.removeAllViews();
-        int nl = 0, no = 0;
-        for (Node n : nodes) {
-            View row = nodeRow(n);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.bottomMargin = dp(8);
-            if (n.local) {
-                nodeListLocal.addView(row, lp);
-                nl++;
+    private void updateDrawer() {
+        if (drawerStatus == null) return;
+        if (!base.isEmpty()) {
+            drawerStatus.setText("守护中 · 已连接 " + hostOf(base));
+            drawerStatus.setTextColor(Ui.JADE);
+            drawerDot.setColor(Ui.JADE);
+            drawerSub.setText("LEYLINE · v" + VERSION + " · " + hostOf(base));
+        } else {
+            drawerStatus.setText(scanning ? "正在寻找节点…" : "未连接");
+            drawerStatus.setTextColor(scanning ? Ui.GOLD : Ui.MUTED);
+            drawerDot.setColor(scanning ? Ui.GOLD : Ui.DIM);
+            drawerSub.setText("LEYLINE · v" + VERSION);
+        }
+        if (drawerServerSub != null) {
+            if (ServerService.isRunning()) {
+                drawerServerSub.setText("守护中 · 端口 " + ServerService.port());
+                drawerServerSub.setTextColor(Ui.JADE);
             } else {
-                nodeListOther.addView(row, lp);
-                no++;
+                drawerServerSub.setText("未开启 · 点一下让手机自己当节点");
+                drawerServerSub.setTextColor(Ui.DIM);
             }
         }
-        if (nl == 0) nodeListLocal.addView(emptyRow("本机还没有地脉服务在应答"));
-        if (no == 0) nodeListOther.addView(emptyRow("同网段暂时没有别的节点"));
-        updateTitle();
     }
 
-    private View emptyRow(String s) {
-        TextView t = tv(s, 12, 0xFF4C6152);
-        t.setPadding(dp(6), dp(4), dp(6), dp(10));
-        return t;
+    // ---------------- 状态 ----------------
+
+    private void setState(int s) {
+        connState = s;
+        if (heroTree != null) heroTree.setState(s);
+        if (stageTree != null) stageTree.setState(s);
+        if (logTree != null) logTree.setState(s);
+
+        if (heroStatus != null) {
+            if (s == ST_CONNECTED) {
+                heroStatus.setText("已连接 · LEYLINE ONLINE");
+                heroStatus.setTextColor(Ui.JADE);
+            } else if (s == ST_CONNECTING) {
+                heroStatus.setText("正在接入 · CONNECTING");
+                heroStatus.setTextColor(Ui.JADE);
+            } else if (s == ST_FAIL) {
+                heroStatus.setText("连接失败 · LINK LOST");
+                heroStatus.setTextColor(Ui.DANGER);
+            } else {
+                heroStatus.setText("未连接 · STANDBY");
+                heroStatus.setTextColor(Ui.MUTED);
+            }
+        }
+        updateHome();
+        updateStage();
+        updateDrawer();
     }
 
-    private View nodeRow(final Node n) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(13), dp(14), dp(13));
-        row.setBackground(round(C_CARD, 14, C_LINE));
+    private void updateHome() {
+        if (heroName == null) return;
+        if (!base.isEmpty()) {
+            heroName.setText(isLocal(hostOf(base)) ? "本机地脉" : hostOf(base));
+            heroIp.setText(base.replace("http://", "").replace("https://", ""));
+        } else {
+            heroName.setText("无主节点");
+            heroIp.setText(scanning ? "正在扫描局域网…" : "等待地脉应答");
+        }
+        if (goBtn != null) {
+            if (!base.isEmpty()) goBtn.setText("进入文件站");
+            else goBtn.setText(scanning ? "扫描中…" : "寻找地脉节点");
+        }
+        String n = String.valueOf(nodes.size());
+        if (statA != null) statA.setText(n);
+        if (homeCount != null) homeCount.setText(n + " 个");
+        if (nodesCount != null) nodesCount.setText(n + " 个");
+        if (aboutNodes != null) aboutNodes.setText(n + " 个");
+        if (aboutPerm != null) {
+            boolean has = hasAllFiles();
+            aboutPerm.setText(has ? "已授予" : "未授予");
+            aboutPerm.setTextColor(has ? Ui.JADE : Ui.GOLD);
+        }
+        if (scanSub != null) {
+            scanSub.setText(scanning
+                    ? "已探测 " + probedCount + " 个地址 · 找到 " + nodes.size() + " 个节点"
+                    : "本机与 /24 网段 · 找到 " + nodes.size() + " 个节点");
+        }
+        if (scanTitle != null) {
+            scanTitle.setText(scanning ? "正在扫描局域网" : (nodes.isEmpty() ? "待机中" : "扫描完成"));
+        }
+    }
 
-        View dot = new View(this);
-        GradientDrawable dg = new GradientDrawable();
-        dg.setShape(GradientDrawable.OVAL);
-        dg.setColor(n.local ? C_ACCENT : C_BLUE);
-        dot.setBackground(dg);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(8), dp(8));
-        dlp.rightMargin = dp(12);
-        row.addView(dot, dlp);
+    private void updateStage() {
+        if (stageTitle == null) return;
+        if (!base.isEmpty()) {
+            stageTitle.setText("已接入 " + hostOf(base));
+            stageTitle.setTextColor(Ui.JADE);
+            stageSub.setText(connState == ST_CONNECTED ? "链路正常 · 可以进入文件站" : "正在接入…");
+        } else if (scanning) {
+            stageTitle.setText("正在寻找地脉");
+            stageTitle.setTextColor(Ui.JADE);
+            stageSub.setText("保持屏幕常亮，扫描大约需要 20 秒");
+        } else {
+            stageTitle.setText("尚未接入");
+            stageTitle.setTextColor(Ui.MUTED);
+            stageSub.setText("扫描到节点后点一下就能接上");
+        }
+    }
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
+    // ---------------- 节点渲染 ----------------
 
-        String name = n.host + ":" + n.port;
-        TextView main = tv(name, 15, C_TEXT);
-        main.setSingleLine(true);
-        main.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        col.addView(main);
+    private void renderNodes() {
+        if (homeList == null) return;
+        homeList.removeAllViews();
+        nodesList.removeAllViews();
 
-        StringBuilder sb = new StringBuilder(n.local ? "本机地脉" : "局域网节点");
-        if (n.url.equals(base)) sb.append(" · 已连接");
-        if (n.url.equals(prefs().getString("last_base", ""))) sb.append(" · 上次用过");
-        TextView sub = tv(sb.toString(), 11, n.url.equals(base) ? C_ACCENT : C_DIM);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(3);
-        col.addView(sub, slp);
+        if (nodes.isEmpty()) {
+            homeList.addView(emptyHint());
+            nodesList.addView(emptyHint());
+        } else {
+            for (Node n : nodes) {
+                homeList.addView(nodeCard(n), top(8));
+                nodesList.addView(nodeCard(n), top(8));
+            }
+        }
+        updateHome();
+    }
 
-        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    private int signalOf(Node n) {
+        if (n.latency < 0) return 0;
+        if (n.latency < 25) return 4;
+        if (n.latency < 60) return 3;
+        if (n.latency < 150) return 2;
+        return 1;
+    }
 
-        TextView arrow = tv("›", 20, C_DIM);
-        row.addView(arrow);
+    private View nodeCard(final Node n) {
+        LinearLayout card = rowBox();
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(13), dp(11), dp(13), dp(11));
+        boolean active = n.url.equals(base);
+        card.setBackground(Ui.round(this, active ? 0xFF12251D : Ui.SURF, dp(15),
+                active ? 0x663BE0A0 : Ui.LINE, dp(1)));
 
-        row.setOnClickListener(v -> openNode(n));
-        row.setOnLongClickListener(v -> {
+        card.addView(iconSquare(IconView.NODE, 36, Ui.JADE));
+
+        LinearLayout col = colBox();
+        LinearLayout nameRow = rowBox();
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = Ui.tv(this, n.host + ":" + n.port, 14.5f, Ui.TEXT, Ui.BOLD);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        nameRow.addView(name);
+        if (!n.local) {
+            IconView lock = new IconView(this, IconView.LOCK, Ui.GOLD);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(12), dp(12));
+            llp.leftMargin = dp(5);
+            nameRow.addView(lock, llp);
+        }
+        col.addView(nameRow);
+
+        String meta = n.local ? "本机地脉" : "局域网节点";
+        if (active) meta += " · 已连接";
+        else if (n.latency >= 0) meta += " · " + n.latency + "ms";
+        else meta += " · 待探测";
+        TextView sub = Ui.tv(this, meta, 11, active ? Ui.JADE : Ui.MUTED, Ui.MONO);
+        sub.setPadding(0, dp(2), 0, 0);
+        col.addView(sub);
+
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WC, 1f);
+        clp.leftMargin = dp(11);
+        card.addView(col, clp);
+
+        LinearLayout right = colBox();
+        right.setGravity(Gravity.END);
+        TextView lat = Ui.tv(this, n.latency >= 0 ? n.latency + "ms" : "—", 11.5f,
+                n.latency >= 0 && n.latency < 60 ? Ui.JADE : Ui.MUTED, Ui.MONO);
+        lat.setGravity(Gravity.END);
+        lat.setSingleLine(true);
+        lat.setLayoutParams(new LinearLayout.LayoutParams(dp(60), WC));
+        right.addView(lat);
+        Widgets.SignalBars bars = new Widgets.SignalBars(this);
+        bars.setLevel(signalOf(n));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(24), dp(15));
+        blp.topMargin = dp(4);
+        right.addView(bars, blp);
+        card.addView(right, new LinearLayout.LayoutParams(WC, WC));
+
+        card.setOnClickListener(v -> openNode(n));
+        card.setOnLongClickListener(v -> {
             showNodeMenu(n);
             return true;
         });
+        press(card);
+        return card;
+    }
+
+    private void showNodeMenu(final Node n) {
+        LinearLayout card = openOverlay(n.host + ":" + n.port);
+        if (card == null) return;
+
+        TextView copy = actionRow("复制地址");
+        copy.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("leyline", n.url));
+            hideOverlay();
+            Toast.makeText(this, "地址已复制", Toast.LENGTH_SHORT).show();
+        });
+        addBody(card, copy);
+
+        TextView rm = actionRow("从列表移除");
+        rm.setTextColor(Ui.DANGER);
+        rm.setOnClickListener(v -> {
+            hideOverlay();
+            nodes.remove(n);
+            if (n.url.equals(base)) disconnect();
+            saveNodes();
+            renderNodes();
+            log(2, "移除节点 " + n.host);
+        });
+        addBody(card, rm);
+        addActions(card, "取消", null, null);
+    }
+
+    // ---------------- 日志 ----------------
+
+    private void log(int lv, String msg) {
+        LogRow r = new LogRow(lv, msg);
+        logs.add(r);
+        while (logs.size() > 400) logs.remove(0);
+        appendDiag(r);
+        if (tabIndex == 2 && logList != null) renderLogs();
+    }
+
+    private void appendDiag(LogRow r) {
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            File f = new File(dir, "leyline_diag.txt");
+            FileWriter w = new FileWriter(f, true);
+            w.write(FMT.format(new Date(r.t)) + " " + lvName(r.lv) + " " + r.msg + "\n");
+            w.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String lvName(int lv) {
+        if (lv == 3) return "ERR";
+        if (lv == 2) return "WARN";
+        return "INFO";
+    }
+
+    private int lvColor(int lv) {
+        if (lv == 3) return Ui.DANGER;
+        if (lv == 2) return Ui.GOLD;
+        return Ui.JADE;
+    }
+
+    private void renderFilter() {
+        if (filterRow == null) return;
+        filterRow.removeAllViews();
+        String[] names = {"全部", "INFO", "WARN", "ERR"};
+        for (int i = 0; i < 4; i++) {
+            TextView c = chip(names[i], filter == i, i);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(WC, WC);
+            if (i > 0) p.leftMargin = dp(7);
+            filterRow.addView(c, p);
+        }
+    }
+
+    private void renderLogs() {
+        if (logList == null) return;
+        logList.removeAllViews();
+        int start = Math.max(0, logs.size() - 220);
+        boolean any = false;
+        for (int i = start; i < logs.size(); i++) {
+            LogRow r = logs.get(i);
+            if (filter != 0 && r.lv != filter) continue;
+            logList.addView(logRowView(r));
+            any = true;
+        }
+        if (!any) {
+            TextView e = Ui.tv(this, "这里还没有日志。", 11, Ui.DIM, Ui.MONO);
+            e.setPadding(0, dp(4), 0, dp(4));
+            logList.addView(e);
+        }
+        if (logScroll != null) {
+            logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private View logRowView(LogRow r) {
+        LinearLayout row = rowBox();
+        row.setPadding(0, dp(2), 0, dp(2));
+        row.setGravity(Gravity.TOP);
+
+        TextView t = Ui.tv(this, FMT.format(new Date(r.t)), 10, Ui.DIM, Ui.MONO);
+        t.setPadding(0, 0, dp(6), 0);
+        row.addView(t);
+
+        TextView lv = Ui.tv(this, lvName(r.lv), 10, lvColor(r.lv), Ui.MONO);
+        lv.setTypeface(Typeface.create(Ui.MONO, Typeface.BOLD));
+        lv.setPadding(0, 0, dp(6), 0);
+        row.addView(lv);
+
+        TextView msg = Ui.tv(this, r.msg, 10, 0xFF9DB8AC, Ui.MONO);
+        msg.setLineSpacing(dp(2), 1f);
+        row.addView(msg, new LinearLayout.LayoutParams(0, WC, 1f));
         return row;
     }
 
-    private void removeNode(Node n) {
-        nodes.remove(n);
-        if (n.url.equals(base)) disconnect();
-        saveNodes();
-        refreshNodes();
-        setStatus("已从列表移除 " + n.host);
-    }
+    // ---------------- 弹层 ----------------
 
-    // ---------------- 节点数据 ----------------
-
-    private boolean hasNode(String url) {
-        String u = normalize(url);
-        for (Node n : nodes) if (n.url.equals(u)) return true;
-        return false;
-    }
-
-    private boolean addNode(String url) {
-        String u = normalize(url);
-        for (Node n : nodes) {
-            if (n.url.equals(u)) {
-                return false;
-            }
-        }
-        Node n = new Node();
-        n.url = u;
-        n.host = hostOf(u);
-        n.port = portOf(u);
-        n.local = isLocal(n.host);
-        nodes.add(n);
-        saveNodes();
-        refreshNodes();
-        return true;
-    }
-
-    private String normalize(String u) {
-        String s = u.trim();
-        if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        return s;
-    }
-
-    private int portOf(String u) {
-        try {
-            URL url = new URL(u);
-            return url.getPort() > 0 ? url.getPort() : 80;
-        } catch (Exception e) {
-            return 8080;
+    private void hideOverlay() {
+        if (overlayLayer != null) {
+            overlayLayer.removeAllViews();
+            overlayLayer.setVisibility(View.GONE);
         }
     }
 
-    private boolean isLocal(String host) {
-        if ("127.0.0.1".equals(host) || "localhost".equals(host)) return true;
-        String ip = myIp();
-        return ip != null && ip.equals(host);
+    private LinearLayout openOverlay(String title) {
+        if (overlayLayer == null) return null;
+        overlayLayer.removeAllViews();
+        overlayLayer.setVisibility(View.VISIBLE);
+
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(20), dp(20), dp(20), dp(20));
+        wrap.setOnClickListener(v -> {
+        });
+
+        LinearLayout card = colBox();
+        card.setBackground(Ui.round(this, Ui.SURF2, dp(20), Ui.LINE_STRONG, dp(1)));
+        card.setPadding(dp(20), dp(18), dp(20), dp(14));
+        card.setOnClickListener(v -> {
+        });
+        card.addView(Ui.tv(this, title, 16.5f, Ui.TEXT, Ui.BOLD));
+
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(MP, WC);
+        clp.gravity = Gravity.CENTER;
+        wrap.addView(card, clp);
+        card.setAlpha(0f);
+        card.setScaleX(0.94f);
+        card.setScaleY(0.94f);
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).start();
+        overlayLayer.addView(wrap, new FrameLayout.LayoutParams(MP, MP));
+        return card;
     }
 
-    private String myIp() {
-        if (myIpCache == null) myIpCache = wifiIp();
-        return myIpCache;
+    private void addBody(LinearLayout card, View v) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MP, WC);
+        p.topMargin = dp(12);
+        card.addView(v, p);
     }
 
-    private void saveNodes() {
-        StringBuilder sb = new StringBuilder();
-        for (Node n : nodes) {
-            sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\n');
+    private void addActions(LinearLayout card, String cancelText, String okText, final Runnable onOk) {
+        LinearLayout row = rowBox();
+        row.setGravity(Gravity.END);
+        if (cancelText != null) {
+            TextView c = Ui.tv(this, cancelText, 14, Ui.MUTED, Ui.MED);
+            c.setPadding(dp(14), dp(12), dp(10), dp(8));
+            c.setOnClickListener(v -> hideOverlay());
+            row.addView(c);
         }
-        prefs().edit().putString("node_list", sb.toString()).apply();
-    }
-
-    private void loadNodes() {
-        String raw = prefs().getString("node_list", "");
-        if (raw == null || raw.isEmpty()) return;
-        for (String line : raw.split("\n")) {
-            String s = line.trim();
-            if (s.isEmpty()) continue;
-            String[] p = s.split("\t");
-            String u = normalize(p[0]);
-            if (hasNode(u)) continue;
-            Node n = new Node();
-            n.url = u;
-            n.host = hostOf(u);
-            n.port = portOf(u);
-            n.local = p.length > 1 ? "1".equals(p[1]) : isLocal(n.host);
-            nodes.add(n);
-        }
-    }
-
-    // ---------------- 连接流程 ----------------
-
-    private void openNode(final Node n) {
-        final String sess = prefs().getString("session", "");
-        final boolean same = n.url.equals(prefs().getString("last_base", ""));
-        if (!sess.isEmpty() && same) {
-            setStatus("正在验证会话…");
-            pool.execute(() -> {
-                String r = http(n.url + "/api/sig?path=", "GET", null, false, sess);
-                final boolean ok = r != null && r.contains("\"n\"");
-                ui.post(() -> {
-                    if (ok) applyCookieAndLoad(n.url, sess);
-                    else {
-                        prefs().edit().remove("session").apply();
-                        showPassOverlay(n);
-                    }
-                });
+        if (okText != null) {
+            TextView o = Ui.tv(this, okText, 14, Ui.JADE, Ui.MED);
+            o.setPadding(dp(14), dp(12), dp(4), dp(8));
+            o.setOnClickListener(v -> {
+                if (onOk != null) onOk.run();
+                else hideOverlay();
             });
-            return;
+            row.addView(o);
         }
-        showPassOverlay(n);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MP, WC);
+        p.topMargin = dp(8);
+        card.addView(row, p);
     }
+
+    private TextView actionRow(String s) {
+        TextView t = Ui.tv(this, s, 14, Ui.TEXT, Ui.MED);
+        t.setPadding(dp(2), dp(13), dp(2), dp(13));
+        return t;
+    }
+
+    private EditText inputBox(String hint, boolean password, boolean mono) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setSingleLine(true);
+        e.setTextSize(14);
+        e.setTextColor(Ui.TEXT);
+        e.setHintTextColor(Ui.DIM);
+        if (mono) e.setTypeface(Ui.MONO);
+        e.setBackground(Ui.round(this, Ui.BG2, dp(12), Ui.LINE_STRONG, dp(1)));
+        e.setPadding(dp(13), dp(11), dp(13), dp(11));
+        if (password) {
+            e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        }
+        return e;
+    }
+
+    private void showInfoOverlay(String title, String message) {
+        LinearLayout card = openOverlay(title);
+        if (card == null) return;
+        TextView body = Ui.tv(this, message, 13, Ui.MUTED, Ui.SANS);
+        body.setLineSpacing(dp(4), 1f);
+        addBody(card, body);
+        addActions(card, null, "知道了", null);
+    }
+
+    private void showConfirmOverlay(String title, String message, String okText, final Runnable onOk) {
+        LinearLayout card = openOverlay(title);
+        if (card == null) return;
+        TextView body = Ui.tv(this, message, 13, Ui.MUTED, Ui.SANS);
+        body.setLineSpacing(dp(4), 1f);
+        addBody(card, body);
+        addActions(card, "取消", okText, () -> {
+            hideOverlay();
+            onOk.run();
+        });
+    }
+
+    // ---------------- 连接 ----------------
 
     private void showPassOverlay(final Node n) {
         LinearLayout card = openOverlay("连接地脉节点");
         if (card == null) return;
-        addBody(card, tv("要连的是 " + n.host + ":" + n.port, 12, C_DIM));
-        final EditText pw = inputBox("口令", true);
+        addBody(card, Ui.tv(this, "要连的是 " + n.host + ":" + n.port, 12, Ui.MUTED, Ui.MONO));
+        final EditText pw = inputBox("口令", true, false);
         addBody(card, pw);
+        addBody(card, Ui.tv(this, "口令只在本机与节点之间传递。", 10.5f, Ui.DIM, Ui.SANS));
         addActions(card, "取消", "连接", () -> {
             String p = pw.getText().toString().trim();
             if (p.isEmpty()) {
@@ -656,10 +1341,11 @@ public class MainActivity extends Activity {
     private void showManualOverlay() {
         LinearLayout card = openOverlay("手动填节点地址");
         if (card == null) return;
-        final EditText et = inputBox("192.168.2.210:8080", false);
+        final EditText et = inputBox("192.168.2.210:8080", false, true);
         String last = prefs().getString("last_base", "");
         if (!last.isEmpty()) et.setText(last.replaceFirst("^https?://", ""));
         addBody(card, et);
+        addBody(card, Ui.tv(this, "同网段里没被扫到时，直接填对方地址。", 10.5f, Ui.DIM, Ui.SANS));
         addActions(card, "取消", "下一步", () -> {
             String s = et.getText().toString().trim();
             if (s.isEmpty()) {
@@ -667,87 +1353,140 @@ public class MainActivity extends Activity {
                 return;
             }
             String u = normalize(s);
-            addNode(u);
             hideOverlay();
-            for (Node n : nodes) {
-                if (n.url.equals(u)) {
-                    showPassOverlay(n);
-                    return;
-                }
+            Node exist = findNode(u);
+            if (exist == null) {
+                exist = new Node(u);
+                nodes.add(exist);
+                saveNodes();
+                renderNodes();
             }
+            showPassOverlay(exist);
         });
     }
 
+    private void openNode(final Node n) {
+        final String s = sess();
+        final boolean same = n.url.equals(prefs().getString("last_base", ""));
+        if (!s.isEmpty() && same) {
+            setState(ST_CONNECTING);
+            log(1, "验证已有会话 " + n.host);
+            pool.execute(() -> {
+                final long t0 = System.currentTimeMillis();
+                String r = http(n.url + "/api/sig?path=", "GET", null, false, s);
+                final boolean ok = r != null && r.contains("\"n\"");
+                final int ms = (int) (System.currentTimeMillis() - t0);
+                ui.post(() -> {
+                    if (ok) {
+                        n.latency = ms;
+                        onConnected(n.url, s);
+                    } else {
+                        prefs().edit().remove("session").apply();
+                        setState(ST_OFF);
+                        log(2, "会话已失效，需要重新输入口令");
+                        showPassOverlay(n);
+                    }
+                });
+            });
+            return;
+        }
+        showPassOverlay(n);
+    }
+
     private void auth(final String target, final String pass) {
-        setStatus("正在与 " + hostOf(target) + " 握手…");
-        Toast.makeText(this, "正在握手…", Toast.LENGTH_SHORT).show();
+        setState(ST_CONNECTING);
+        log(1, "向 " + hostOf(target) + " 发起握手");
+        final long t0 = System.currentTimeMillis();
         pool.execute(() -> {
             String hs = http(target + "/api/handshake", "POST", null, true);
             String nonce = jsonField(hs, "challenge");
             if (nonce == null) {
-                String e = jsonField(hs, "error");
-                final String msg = e == null ? "对方没有说话" : e;
+                final String msg = jsonField(hs, "error");
                 ui.post(() -> {
-                    setStatus("握手失败：" + msg);
-                    Toast.makeText(this, "握手失败：" + msg, Toast.LENGTH_LONG).show();
+                    setState(ST_FAIL);
+                    log(3, "握手失败：" + (msg == null ? "对方没有说话" : msg));
+                    ui.postDelayed(() -> {
+                        if (base.isEmpty()) setState(ST_OFF);
+                    }, 2600);
                 });
                 return;
             }
             String body = "{\"challenge\":\"" + nonce + "\",\"pass\":\"" + jsonEscape(pass) + "\"}";
             String rs = http(target + "/api/auth", "POST", body, false);
-            String sess = jsonField(rs, "session");
-            if (sess == null) {
-                String e = jsonField(rs, "error");
-                final String msg = e == null ? "未知原因" : e;
+            String s = jsonField(rs, "session");
+            final int ms = (int) (System.currentTimeMillis() - t0);
+            if (s == null) {
+                final String msg = jsonField(rs, "error");
                 ui.post(() -> {
-                    setStatus("验证没通过：" + msg);
-                    Toast.makeText(this, "验证没通过：" + msg, Toast.LENGTH_LONG).show();
+                    setState(ST_FAIL);
+                    log(3, "口令验证没通过：" + (msg == null ? "未知原因" : msg));
+                    ui.postDelayed(() -> {
+                        if (base.isEmpty()) setState(ST_OFF);
+                    }, 2600);
                 });
                 return;
             }
-            prefs().edit().putString("last_base", target).putString("session", sess).apply();
-            if (!hasNode(target)) addNode(target);
-            ui.post(() -> applyCookieAndLoad(target, sess));
+            ui.post(() -> {
+                Node n = findNode(target);
+                if (n != null) n.latency = ms;
+                onConnected(target, s);
+            });
         });
     }
 
-    private void tryAutoLogin(final String url, final String sess) {
-        setStatus("正在回到上次的地脉…");
+    private void tryAutoLogin(final String url, final String s) {
+        setState(ST_CONNECTING);
+        log(1, "回到上次的地脉 " + hostOf(url));
         pool.execute(() -> {
-            String r = http(url + "/api/sig?path=", "GET", null, false, sess);
+            final long t0 = System.currentTimeMillis();
+            String r = http(url + "/api/sig?path=", "GET", null, false, s);
             final boolean ok = r != null && r.contains("\"n\"");
+            final int ms = (int) (System.currentTimeMillis() - t0);
             ui.post(() -> {
                 if (ok) {
-                    addNode(url);
-                    applyCookieAndLoad(url, sess);
+                    if (findNode(url) == null) {
+                        nodes.add(new Node(url));
+                        saveNodes();
+                    }
+                    Node n = findNode(url);
+                    if (n != null) n.latency = ms;
+                    onConnected(url, s);
                 } else {
                     prefs().edit().remove("session").apply();
-                    addNode(url);
-                    goHome();
+                    if (findNode(url) == null) {
+                        nodes.add(new Node(url));
+                        saveNodes();
+                    }
+                    renderNodes();
+                    setState(ST_OFF);
+                    log(2, "上次的会话过期了，重新扫描");
                     discover();
                 }
             });
         });
     }
 
-    private void applyCookieAndLoad(String baseUrl, String session) {
-        base = baseUrl;
-        try {
-            CookieManager cm = CookieManager.getInstance();
-            cm.setAcceptCookie(true);
-            cm.setCookie(baseUrl, "vc=" + session + "; path=/");
-            cm.flush();
-        } catch (Exception ignored) {
+    private void onConnected(String url, String s) {
+        base = url;
+        prefs().edit().putString("last_base", url).putString("session", s).apply();
+        if (findNode(url) == null) {
+            nodes.add(new Node(url));
+            saveNodes();
         }
-        homePage.setVisibility(View.GONE);
-        web.setVisibility(View.VISIBLE);
-        updateTitle();
-        refreshNodes();
-        setStatus("已连接到 " + hostOf(baseUrl));
-        web.loadUrl(baseUrl + "/");
+        setState(ST_CONNECTED);
+        renderNodes();
+        updateDrawer();
+        log(1, "已连接 " + hostOf(url) + "，会话已保存");
+        refreshStats();
+        Toast.makeText(this, "已接入 " + hostOf(url), Toast.LENGTH_SHORT).show();
     }
 
     private void disconnect() {
+        if (base.isEmpty()) {
+            Toast.makeText(this, "现在没有连接", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String old = hostOf(base);
         base = "";
         prefs().edit().remove("session").apply();
         try {
@@ -756,43 +1495,163 @@ public class MainActivity extends Activity {
             cm.flush();
         } catch (Exception ignored) {
         }
-        try {
-            web.loadUrl("about:blank");
-        } catch (Exception ignored) {
-        }
-        goHome();
-        refreshNodes();
+        hideFiles();
+        if (statB != null) statB.setText("—");
+        if (statC != null) statC.setText("—");
+        setState(ST_OFF);
+        renderNodes();
+        log(2, "已断开 " + old);
         Toast.makeText(this, "已断开连接", Toast.LENGTH_SHORT).show();
     }
 
-    private void goHome() {
-        web.setVisibility(View.GONE);
-        homePage.setVisibility(View.VISIBLE);
-        updateTitle();
+    // ---------------- 本机服务端 ----------------
+
+    private boolean hasAllFiles() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return true;
     }
 
-    private void onRefresh() {
-        if (base != null && !base.isEmpty() && web.getVisibility() == View.VISIBLE) {
-            web.reload();
-        } else {
-            discover();
+    private void openAllFilesSettings() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        try {
+            Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "这台机器没有这个设置页", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
-    private void updateTitle() {
-        if (titleText == null) return;
-        if (!base.isEmpty()) {
-            titleText.setText(hostOf(base) + ":" + portOf(base));
-        } else if (scanning) {
-            titleText.setText("正在寻找地脉…");
+    private void showAllFilesGuide() {
+        LinearLayout card = openOverlay("允许读取全部文件");
+        if (card == null) return;
+        TextView body = Ui.tv(this, "服务端要能把 /sdcard 当根目录，需要「所有文件访问权限」。\n\n"
+                + "去设置里打开后回来，开关会自动继续。", 13, Ui.MUTED, Ui.SANS);
+        body.setLineSpacing(dp(4), 1f);
+        addBody(card, body);
+        addActions(card, "稍后", "去设置", () -> {
+            hideOverlay();
+            openAllFilesSettings();
+        });
+    }
+
+    private void toggleServer() {
+        if (ServerService.isRunning()) {
+            stopService(new Intent(this, ServerService.class));
+            log(2, "本机服务端已停止");
+            if (base.startsWith("http://127.0.0.1")) disconnect();
+            else updateDrawer();
+            Toast.makeText(this, "本机节点已停止", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!hasAllFiles()) {
+            wantServer = true;
+            showAllFilesGuide();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2001);
+        }
+        Intent svc = new Intent(this, ServerService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+        else startService(svc);
+        log(1, "正在启动本机服务端…");
+        updateDrawer();
+        ui.postDelayed(this::afterServerStart, 1100);
+    }
+
+    private void afterServerStart() {
+        if (ServerService.isRunning()) {
+            int p = ServerService.port();
+            String url = "http://127.0.0.1:" + p;
+            log(1, "本机服务端运行在端口 " + p + "，根目录 /sdcard");
+            File sd = Environment.getExternalStorageDirectory();
+            boolean can = sd.listFiles() != null;
+            log(can ? 1 : 3, can ? "存储可读 · " + sd.getAbsolutePath()
+                    : "存储不可读，所有文件访问权限可能没生效");
+            if (findNode(url) == null) {
+                Node n = new Node(url);
+                n.local = true;
+                nodes.add(n);
+                saveNodes();
+                renderNodes();
+            }
+            if (!url.equals(base)) auth(url, CloudServer.PASS);
         } else {
-            titleText.setText("未连接");
+            String e = ServerService.error();
+            log(3, "服务端没起来：" + (e == null || e.isEmpty() ? "未知原因" : e));
+            Toast.makeText(this, "服务端没起来：" + e, Toast.LENGTH_LONG).show();
+        }
+        updateDrawer();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateDrawer();
+        boolean has = hasAllFiles();
+        if (has && !permOk) {
+            permOk = true;
+            if (ServerService.isRunning()) restartServer();
+        } else if (!has) {
+            permOk = false;
+        }
+        if (wantServer && has) {
+            wantServer = false;
+            toggleServer();
         }
     }
 
-    private void setStatus(String s) {
-        if (statusLine != null) statusLine.setText(s);
-        updateTitle();
+    private void restartServer() {
+        log(1, "存储权限已就绪，重启服务端");
+        stopService(new Intent(this, ServerService.class));
+        ServerService.forget();
+        ui.postDelayed(this::toggleServer, 700);
+    }
+
+    private void refreshStats() {
+        final String url = base;
+        final String s = sess();
+        if (url.isEmpty() || s.isEmpty()) return;
+        pool.execute(() -> {
+            String info = http(url + "/api/info", "GET", null, false, s);
+            String sig = http(url + "/api/sig?path=", "GET", null, false, s);
+            final int uptime = jsonInt(info, "uptime", -1);
+            final int count = jsonInt(sig, "n", -1);
+            final long size = jsonLong(sig, "s", -1);
+            ui.post(() -> {
+                if (!url.equals(base)) return;
+                if (count >= 0) statB.setText(fmtCount(count));
+                if (uptime >= 0) statC.setText(fmtUptime(uptime));
+                if (count >= 0) log(1, "节点统计：文件 " + count + " 个 / " + fmtSize(size));
+            });
+        });
+    }
+
+    private String fmtCount(int n) {
+        if (n < 1000) return String.valueOf(n);
+        return String.format(Locale.US, "%.1fk", n / 1000f);
+    }
+
+    private String fmtUptime(int sec) {
+        if (sec < 60) return sec + "s";
+        if (sec < 3600) return (sec / 60) + "m";
+        if (sec < 86400) return (sec / 3600) + "h " + ((sec % 3600) / 60) + "m";
+        return (sec / 86400) + "d";
+    }
+
+    private String fmtSize(long b) {
+        if (b < 0) return "—";
+        if (b < 1024) return b + "B";
+        if (b < 1024 * 1024) return (b / 1024) + "KB";
+        if (b < 1024L * 1024 * 1024) return (b / 1024 / 1024) + "MB";
+        return String.format(Locale.US, "%.1fGB", b / 1024.0 / 1024 / 1024);
     }
 
     // ---------------- 发现 ----------------
@@ -800,46 +1659,78 @@ public class MainActivity extends Activity {
     private void discover() {
         if (scanning) return;
         scanning = true;
-        diag("=== discover " + new java.util.Date());
-        setStatus(nodes.isEmpty() ? "正在扫描本机与局域网…" : "正在再找一次，已有 " + nodes.size() + " 个节点");
+        probed.clear();
+        probedCount = 0;
         myIpCache = null;
+        if (base.isEmpty()) setState(ST_CONNECTING);
+        updateDrawer();
+        updateStage();
+        updateHome();
+        log(1, "开始扫描本机与局域网");
 
-        String ip = wifiIp();
         Set<String> hosts = new LinkedHashSet<>();
         hosts.add("127.0.0.1");
+        String ip = wifiIp();
         if (ip != null) hosts.add(ip);
         hosts.add("localhost");
-        String lastBase = prefs().getString("last_base", "");
-        if (!lastBase.isEmpty()) {
-            String h = hostOf(lastBase);
-            if (!h.isEmpty()) hosts.add(h);
-        }
+        String last = prefs().getString("last_base", "");
+        if (!last.isEmpty()) hosts.add(hostOf(last));
+
         for (String h : hosts) {
             for (int p : PORTS) {
                 probe("http://" + h + ":" + p);
             }
         }
-        ui.postDelayed(this::scanSubnets, 1800);
+        ui.postDelayed(this::scanSubnets, 1500);
         ui.postDelayed(() -> {
             scanning = false;
-            flushDiag();
-            if (nodes.isEmpty()) {
-                setStatus("没找到节点。检查一下守护是否在跑，或手动填地址。");
-            } else {
-                setStatus("找到 " + nodes.size() + " 个节点");
-            }
-            updateTitle();
-        }, 22000);
+            if (base.isEmpty()) setState(ST_OFF);
+            log(nodes.isEmpty() ? 2 : 1,
+                    nodes.isEmpty() ? "没有找到节点，检查一下守护进程" : "扫描完成，共 " + nodes.size() + " 个节点");
+            updateHome();
+            updateStage();
+            updateDrawer();
+        }, 20000);
     }
 
     private void probe(final String u) {
+        if (probed.contains(u)) return;
+        probed.add(u);
+        probedCount++;
         pool.execute(() -> {
+            final long t0 = System.currentTimeMillis();
             String r = http(u + "/api/ping", "GET", null, true);
-            if ("voidcloud".equals(jsonField(r, "app"))) {
+            if (r != null && "voidcloud".equals(jsonField(r, "app"))) {
+                final int ms = (int) (System.currentTimeMillis() - t0);
                 ui.post(() -> {
-                    if (addNode(u)) {
-                        diag("hit " + u);
-                        setStatus("找到 " + nodes.size() + " 个节点");
+                    Node n = findNode(u);
+                    boolean added = false;
+                    if (n == null) {
+                        Node twin = null;
+                        if (isLocal(hostOf(u))) {
+                            int port = portOfUrl(u);
+                            for (Node x : nodes) {
+                                if (x.local && x.port == port) {
+                                    twin = x;
+                                    break;
+                                }
+                            }
+                        }
+                        if (twin != null) {
+                            n = twin;
+                        } else {
+                            n = new Node(u);
+                            n.local = isLocal(n.host);
+                            nodes.add(n);
+                            added = true;
+                        }
+                    }
+                    n.latency = ms;
+                    saveNodes();
+                    renderNodes();
+                    if (added) {
+                        log(1, "发现节点 " + hostOf(u) + " · " + ms + "ms");
+                        updateHome();
                     }
                 });
             }
@@ -857,236 +1748,96 @@ public class MainActivity extends Activity {
             prefixes.add(gw.substring(0, gw.lastIndexOf('.') + 1));
         }
         if (prefixes.isEmpty()) {
-            diag("scan: no prefix");
+            log(2, "拿不到本机网段，只能扫本机");
             return;
         }
         for (final String prefix : prefixes) {
-            diag("scan " + prefix + "x:8080");
+            log(1, "展开网段 " + prefix + "0/24");
             for (int i = 1; i < 255; i++) {
-                final String host = prefix + i;
-                pool.execute(() -> {
-                    String r = http("http://" + host + ":8080/api/ping", "GET", null, true);
-                    if ("voidcloud".equals(jsonField(r, "app"))) {
-                        final String u = "http://" + host + ":8080";
-                        ui.post(() -> {
-                            if (addNode(u)) {
-                                diag("scan hit " + host);
-                                setStatus("找到 " + nodes.size() + " 个节点");
-                            }
-                        });
-                    }
-                });
+                probe("http://" + prefix + i + ":8080");
             }
         }
     }
 
-    private void showNodeListOverlay() {
-        if (nodes.isEmpty()) {
-            Toast.makeText(this, "还没有节点，先找一次或手动填地址", Toast.LENGTH_SHORT).show();
+    private void onRefresh() {
+        if (tabIndex == 1) {
+            discover();
+        } else if (tabIndex == 2) {
+            renderLogs();
+            log(1, "刷新日志视图");
+        } else if (!base.isEmpty()) {
+            refreshStats();
+            Toast.makeText(this, "已刷新节点状态", Toast.LENGTH_SHORT).show();
+        } else {
+            discover();
+        }
+    }
+
+    // ---------------- 文件站 ----------------
+
+    private void showFiles() {
+        if (base.isEmpty()) {
+            Toast.makeText(this, "先连接一个节点", Toast.LENGTH_SHORT).show();
             return;
         }
-        LinearLayout card = openOverlay("切换地脉节点");
-        if (card == null) return;
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        for (final Node n : nodes) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.VERTICAL);
-            row.setPadding(dp(6), dp(11), dp(6), dp(11));
-            row.addView(tv(n.host + ":" + n.port, 14, n.url.equals(base) ? C_ACCENT : C_TEXT));
-            StringBuilder sb = new StringBuilder(n.local ? "本机地脉" : "局域网节点");
-            if (n.url.equals(base)) sb.append(" ·已连接");
-            if (n.url.equals(prefs().getString("last_base", ""))) sb.append(" ·上次用过");
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            slp.topMargin = dp(3);
-            row.addView(tv(sb.toString(), 11, C_DIM), slp);
-            row.setOnClickListener(v -> {
-                hideOverlay();
-                openNode(n);
-            });
-            list.addView(row);
-        }
-        ScrollView sc = new ScrollView(this);
-        sc.addView(list, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(250));
-        slp.topMargin = dp(10);
-        card.addView(sc, slp);
-        addActions(card, "收起", null, null);
-    }
-
-    // ---------------- 诊断与关于 ----------------
-
-    // ---------------- 内联弹层 ----------------
-
-    private void hideOverlay() {
-        if (overlayLayer != null) {
-            overlayLayer.removeAllViews();
-            overlayLayer.setVisibility(View.GONE);
-        }
-    }
-
-    private LinearLayout openOverlay(String title) {
-        if (overlayLayer == null) return null;
-        overlayLayer.removeAllViews();
-        overlayLayer.setVisibility(View.VISIBLE);
-
-        FrameLayout wrap = new FrameLayout(this);
-        wrap.setPadding(dp(22), dp(22), dp(22), dp(22));
-        wrap.setOnClickListener(v -> {
-        });
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(round(C_CARD, 18, C_LINE));
-        card.setPadding(dp(20), dp(18), dp(20), dp(12));
-        card.setOnClickListener(v -> {
-        });
-
-        card.addView(tv(title, 17, C_TEXT));
-
-        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.gravity = Gravity.CENTER;
-        wrap.addView(card, clp);
-        overlayLayer.addView(wrap, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return card;
-    }
-
-    private void addBody(LinearLayout card, View v) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(12);
-        card.addView(v, lp);
-    }
-
-    private void addActions(LinearLayout card, String cancelText, String okText, final Runnable onOk) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.END);
-
-        if (cancelText != null) {
-            TextView c = tv(cancelText, 14, C_DIM);
-            c.setPadding(dp(14), dp(12), dp(14), dp(8));
-            c.setOnClickListener(v -> hideOverlay());
-            row.addView(c);
-        }
-        if (okText != null) {
-            TextView o = tv(okText, 14, C_ACCENT);
-            o.setPadding(dp(16), dp(12), dp(6), dp(8));
-            o.setOnClickListener(v -> {
-                if (onOk != null) onOk.run();
-                else hideOverlay();
-            });
-            row.addView(o);
-        }
-
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = dp(10);
-        card.addView(row, rlp);
-    }
-
-    private EditText inputBox(String hint, boolean password) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setSingleLine(true);
-        e.setTextSize(14);
-        e.setTextColor(C_TEXT);
-        e.setHintTextColor(C_DIM);
-        e.setBackground(round(0xFF101C15, 10, C_LINE));
-        e.setPadding(dp(12), dp(10), dp(12), dp(10));
-        if (password) {
-            e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        }
-        return e;
-    }
-
-    private void showInfoOverlay(String title, String message) {
-        LinearLayout card = openOverlay(title);
-        if (card == null) return;
-        TextView body = tv(message, 13, C_DIM);
-        body.setLineSpacing(dp(3), 1f);
-        addBody(card, body);
-        addActions(card, null, "知道了", null);
-    }
-
-    private void showConfirmOverlay(String title, String message, String okText, final Runnable onOk) {
-        LinearLayout card = openOverlay(title);
-        if (card == null) return;
-        TextView body = tv(message, 13, C_DIM);
-        body.setLineSpacing(dp(3), 1f);
-        addBody(card, body);
-        addActions(card, "取消", okText, () -> {
-            hideOverlay();
-            onOk.run();
-        });
-    }
-
-    private TextView actionRow(String s) {
-        TextView t = tv(s, 14, C_TEXT);
-        t.setPadding(dp(6), dp(13), dp(6), dp(13));
-        return t;
-    }
-
-    private void showNodeMenu(final Node n) {
-        LinearLayout card = openOverlay(n.host + ":" + n.port);
-        if (card == null) return;
-        TextView copy = actionRow("复制地址");
-        copy.setOnClickListener(v -> {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("leyline", n.url));
-            hideOverlay();
-            Toast.makeText(this, "地址已复制", Toast.LENGTH_SHORT).show();
-        });
-        addBody(card, copy);
-        TextView rm = actionRow("从列表移除");
-        rm.setTextColor(0xFFE08A7A);
-        rm.setOnClickListener(v -> {
-            hideOverlay();
-            removeNode(n);
-        });
-        addBody(card, rm);
-        addActions(card, "取消", null, null);
-    }
-
-    // ---------------- 诊断与关于 ----------------
-
-    private void showDiag() {
-        StringBuilder sb = new StringBuilder();
+        if (filesPage == null) buildFilesPage();
+        filesPage.setVisibility(View.VISIBLE);
+        if (tabBar != null) tabBar.setVisibility(View.GONE);
         try {
-            java.io.File dir = getExternalFilesDir(null);
-            if (dir != null) {
-                java.io.File f = new java.io.File(dir, "leyline_diag.txt");
-                if (f.exists()) {
-                    BufferedReader r = new BufferedReader(new java.io.FileReader(f));
-                    String line;
-                    List<String> all = new ArrayList<>();
-                    while ((line = r.readLine()) != null) all.add(line);
-                    r.close();
-                    int from = Math.max(0, all.size() - 40);
-                    for (int i = from; i < all.size(); i++) sb.append(all.get(i)).append('\n');
-                }
-            }
-        } catch (Exception e) {
-            sb.append("读不到日志：").append(e.getMessage());
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setCookie(base, "vc=" + sess() + "; path=/");
+            cm.flush();
+        } catch (Exception ignored) {
         }
-        if (sb.length() == 0) sb.append("日志还是空的。");
-
-        LinearLayout card = openOverlay("诊断日志");
-        if (card == null) return;
-        TextView body = tv(sb.toString(), 12, C_DIM);
-        body.setLineSpacing(dp(3), 1f);
-        ScrollView sc = new ScrollView(this);
-        sc.addView(body, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320));
-        lp.topMargin = dp(12);
-        card.addView(sc, lp);
-        addActions(card, null, "知道了", null);
+        web.loadUrl(base + "/");
     }
 
-    private void showAbout() {
-        showInfoOverlay("地脉直连 v" + VERSION,
-                "把手机变成只认专属客户端的局域网文件站。\n\n本机是节点时标绿点，局域网里别的机器标蓝点。只走局域网，不出公网。");
+    private void hideFiles() {
+        if (filesPage != null && filesPage.getVisibility() == View.VISIBLE) {
+            filesPage.setVisibility(View.GONE);
+        }
+        if (tabBar != null && tabBar.getVisibility() == View.GONE) {
+            tabBar.setVisibility(View.VISIBLE);
+        }
     }
 
-    // ---------------- WebView ----------------
+    private boolean filesVisible() {
+        return filesPage != null && filesPage.getVisibility() == View.VISIBLE;
+    }
+
+    private void buildFilesPage() {
+        filesPage = new FrameLayout(this);
+        filesPage.setBackgroundColor(Ui.BG);
+
+        LinearLayout col = colBox();
+        View statusPad = new View(this);
+        col.addView(statusPad, new LinearLayout.LayoutParams(MP, statusBarHeight()));
+
+        LinearLayout bar = rowBox();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        bar.addView(iconButton(IconView.BACK, this::hideFiles),
+                new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        TextView title = Ui.tv(this, "文件站", 15, Ui.TEXT, Ui.BOLD);
+        title.setGravity(Gravity.CENTER);
+        bar.addView(title, new LinearLayout.LayoutParams(0, WC, 1f));
+
+        bar.addView(iconButton(IconView.REFRESH, () -> {
+            if (web != null) web.reload();
+        }), new LinearLayout.LayoutParams(dp(38), dp(38)));
+        col.addView(bar);
+
+        web = new WebView(this);
+        setupWeb();
+        col.addView(web, new LinearLayout.LayoutParams(MP, 0, 1f));
+
+        filesPage.addView(col, new FrameLayout.LayoutParams(MP, MP));
+        root.addView(filesPage, new FrameLayout.LayoutParams(MP, MP));
+        filesPage.setVisibility(View.GONE);
+    }
 
     private void setupWeb() {
         WebSettings s = web.getSettings();
@@ -1099,7 +1850,7 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        web.setBackgroundColor(C_BG);
+        web.setBackgroundColor(Ui.BG);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -1115,21 +1866,12 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView v, String url) {
                 return handleUrl(url);
             }
-
-            @Override
-            public void onPageFinished(WebView v, String url) {
-                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-                    updateTitle();
-                }
-            }
         });
 
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
-                if (fileCallback != null) {
-                    fileCallback.onReceiveValue(null);
-                }
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = cb;
                 try {
                     Intent i = new Intent(Intent.ACTION_GET_CONTENT);
@@ -1232,8 +1974,122 @@ public class MainActivity extends Activity {
         return json.substring(q1 + 1, q2);
     }
 
+    private int jsonInt(String json, String key, int def) {
+        if (json == null) return def;
+        String k = "\"" + key + "\"";
+        int i = json.indexOf(k);
+        if (i < 0) return def;
+        int c = json.indexOf(':', i + k.length());
+        if (c < 0) return def;
+        int e = c + 1;
+        while (e < json.length() && "-0123456789".indexOf(json.charAt(e)) < 0) e++;
+        int f = e;
+        while (f < json.length() && "-0123456789".indexOf(json.charAt(f)) >= 0) f++;
+        if (f <= e) return def;
+        try {
+            return Integer.parseInt(json.substring(e, f));
+        } catch (Exception ex) {
+            return def;
+        }
+    }
+
+    private long jsonLong(String json, String key, long def) {
+        if (json == null) return def;
+        String k = "\"" + key + "\"";
+        int i = json.indexOf(k);
+        if (i < 0) return def;
+        int c = json.indexOf(':', i + k.length());
+        if (c < 0) return def;
+        int e = c + 1;
+        while (e < json.length() && "-0123456789".indexOf(json.charAt(e)) < 0) e++;
+        int f = e;
+        while (f < json.length() && "-0123456789".indexOf(json.charAt(f)) >= 0) f++;
+        if (f <= e) return def;
+        try {
+            return Long.parseLong(json.substring(e, f));
+        } catch (Exception ex) {
+            return def;
+        }
+    }
+
     private String jsonEscape(String s) {
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    // ---------------- 节点数据 ----------------
+
+    private Node findNode(String url) {
+        String u = normalize(url);
+        for (Node n : nodes) if (n.url.equals(u)) return n;
+        return null;
+    }
+
+    private boolean isLocal(String host) {
+        if ("127.0.0.1".equals(host) || "localhost".equals(host)) return true;
+        String ip = myIp();
+        return ip != null && ip.equals(host);
+    }
+
+    private String myIp() {
+        if (myIpCache == null) myIpCache = wifiIp();
+        return myIpCache;
+    }
+
+    private void saveNodes() {
+        StringBuilder sb = new StringBuilder();
+        for (Node n : nodes) {
+            sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\n');
+        }
+        prefs().edit().putString("node_list", sb.toString()).apply();
+    }
+
+    private void loadNodes() {
+        String raw = prefs().getString("node_list", "");
+        if (raw == null || raw.isEmpty()) return;
+        for (String line : raw.split("\n")) {
+            String s = line.trim();
+            if (s.isEmpty()) continue;
+            String[] p = s.split("\t");
+            String u = normalize(p[0]);
+            if (findNode(u) != null) continue;
+            Node n = new Node(u);
+            n.local = p.length > 1 ? "1".equals(p[1]) : isLocal(n.host);
+            if (n.local) {
+                boolean twin = false;
+                for (Node x : nodes) {
+                    if (x.local && x.port == n.port) {
+                        twin = true;
+                        break;
+                    }
+                }
+                if (twin) continue;
+            }
+            nodes.add(n);
+        }
+    }
+
+    private String normalize(String u) {
+        String s = u.trim();
+        if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private String hostOf(String url) {
+        try {
+            return new URL(url).getHost();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private int portOfUrl(String u) {
+        try {
+            int p = new URL(u).getPort();
+            return p > 0 ? p : 80;
+        } catch (Exception e) {
+            return 8080;
+        }
     }
 
     private String gatewayIp() {
@@ -1246,35 +2102,6 @@ public class MainActivity extends Activity {
             return (gw & 0xFF) + "." + ((gw >> 8) & 0xFF) + "." + ((gw >> 16) & 0xFF) + "." + ((gw >> 24) & 0xFF);
         } catch (Exception e) {
             return null;
-        }
-    }
-
-    private String hostOf(String baseUrl) {
-        try {
-            return new URL(baseUrl).getHost();
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    private final List<String> diagLines = Collections.synchronizedList(new ArrayList<String>());
-
-    private void diag(String s) {
-        if (diagLines.size() < 800) diagLines.add(s);
-    }
-
-    private void flushDiag() {
-        try {
-            java.io.File dir = getExternalFilesDir(null);
-            if (dir == null) return;
-            java.io.File f = new java.io.File(dir, "leyline_diag.txt");
-            java.io.FileWriter w = new java.io.FileWriter(f, true);
-            synchronized (diagLines) {
-                for (String s : diagLines) w.write(s + "\n");
-                diagLines.clear();
-            }
-            w.close();
-        } catch (Exception ignored) {
         }
     }
 
@@ -1326,24 +2153,20 @@ public class MainActivity extends Activity {
             closeDrawer();
             return;
         }
-        if (web != null && web.getVisibility() == View.VISIBLE) {
-            if (web.canGoBack()) {
-                web.goBack();
-            } else {
-                goHome();
-            }
+        if (filesVisible()) {
+            if (web != null && web.canGoBack()) web.goBack();
+            else hideFiles();
+            return;
+        }
+        if (tabIndex != 0) {
+            setTab(0);
             return;
         }
         confirmExit();
     }
 
     private void confirmExit() {
-        showConfirmOverlay("离开地脉直连？", "会话会保留，下次进来不用重新输入口令。", "退出", new Runnable() {
-            @Override
-            public void run() {
-                finish();
-            }
-        });
+        showConfirmOverlay("离开地脉直连？", "会话会保留，下次进来不用再输一次口令。", "退出", this::finish);
     }
 
     @Override
@@ -1357,9 +2180,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        try {
-            web.destroy();
-        } catch (Exception ignored) {
+        if (web != null) {
+            try {
+                web.destroy();
+            } catch (Exception ignored) {
+            }
         }
         pool.shutdownNow();
         super.onDestroy();

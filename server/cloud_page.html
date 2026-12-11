@@ -131,6 +131,17 @@
   .toast { position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%); z-index: 95; padding: 8px 16px;
            border-radius: 999px; background: rgba(0,0,0,.8); color: #fff; font-size: 12px; display: none; }
   .toast.show { display: block; }
+
+/* --- 悬浮底栏（APP 内嵌版） --- */
+#bottom, #bottomSel{
+  left:14px; right:14px; bottom:14px; height:60px;
+  border:1px solid var(--line); border-radius:30px; padding:0 8px;
+  background:rgba(12,25,19,.96);
+  box-shadow:0 10px 30px rgba(0,0,0,.5);
+}
+#bottom button, #bottomSel button{ max-width:none; height:48px; border-radius:24px; font-size:18px; }
+#bottom button span, #bottomSel button span{ font-size:10px; }
+.pane{ padding-bottom:96px; }
 </style>
 </head>
 <body>

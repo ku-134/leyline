@@ -1,14 +1,11 @@
 #!/bin/sh
-# 地脉直连 App 构建（不依赖 Gradle）：aapt2 -> javac -> d8 -> zipalign -> apksigner
-# 用法：sh app/build.sh
-# 依赖：Android SDK build-tools 34 + platforms/android-34，可通过 ANDROID_SDK 覆盖
-SDK=${ANDROID_SDK:-/opt/android-sdk}
+# VoidCloud 手动构建（不依赖 Gradle）：aapt2 -> javac -> d8 -> zipalign -> apksigner
+SDK=/opt/android-sdk
 BT=$SDK/build-tools/34.0.0
 PLAT=$SDK/platforms/android-34/android.jar
-AAPT2=${AAPT2:-$BT/aapt2}
-ZIPALIGN=${ZIPALIGN:-$BT/zipalign}
-PROJ=$(cd "$(dirname "$0")" && pwd)
-SRC=$PROJ/src/main
+AAPT2=/root/aapt2-wrapper/aapt2
+ZIPALIGN=/root/androidbin/zipalign
+PROJ=/home/voidcloud
 OUT=$PROJ/build
 KEYSTORE=$PROJ/debug.keystore
 
@@ -16,17 +13,18 @@ rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 
 echo '== 1. 编译资源 =='
-"$AAPT2" compile --dir "$SRC/res" -o "$OUT/res.zip" || exit 1
+"$AAPT2" compile --dir "$PROJ/app/src/main/res" -o "$OUT/res.zip" || exit 1
 
 echo '== 2. 链接资源 =='
 "$AAPT2" link -o "$OUT/base.apk" -I "$PLAT" \
-  --manifest "$SRC/AndroidManifest.xml" \
+  --manifest "$PROJ/app/src/main/AndroidManifest.xml" \
   --java "$OUT/gen" \
+  -A "$PROJ/app/src/main/assets" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 5 --version-name 2.3 "$OUT/res.zip" || exit 1
+  --version-code 41 --version-name 4.1 "$OUT/res.zip" || exit 1
 
 echo '== 3. 编译 Java =='
-find "$SRC/java" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
+find "$PROJ/app/src/main/java" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac -encoding UTF-8 -source 11 -target 11 -classpath "$PLAT" -nowarn -d "$OUT/classes" @"$OUT/sources.txt" || exit 1
 
 echo '== 4. dex =='
