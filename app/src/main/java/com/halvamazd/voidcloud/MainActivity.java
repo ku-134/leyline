@@ -1,5 +1,8 @@
 package com.halvamazd.voidcloud;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ClipData;
@@ -16,10 +19,13 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -138,7 +144,21 @@ public class MainActivity extends Activity {
     private View[] pages = new View[4];
     private Tab[] tabs = new Tab[4];
     private int tabIndex = 0;
+    private int hapticIdx = -1;
+    private Vibrator vib;
     private View tabBar;
+    private FrameLayout tabFrame;
+    private LinearLayout tabRow;
+    private View tabIndicator;
+    private float tabRowW = 0f;
+    private float indX = 0f;
+    private float indW = 0f;
+    private float tabDownX = 0f;
+    private float tabDownY = 0f;
+    private float tabLastX = 0f;
+    private boolean tabDragging = false;
+    private boolean tabLocked = false;
+    private ValueAnimator indAnim;
     private TextView headerTitle;
     private TextView headerSub;
     private FrameLayout filesPage;
@@ -758,36 +778,258 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         return v;
     }
 
+    private final Runnable tabLongPress = () -> enterTabDrag(true);
+
     private View buildTabs() {
-        LinearLayout bar = rowBox();
-        bar.setPadding(dp(6), dp(6), dp(6), dp(6));
-        bar.setBackground(Ui.round(this, 0xF50C1913, dp(30), Ui.LINE_STRONG, dp(1)));
-        bar.setElevation(dp(12));
+        tabFrame = new FrameLayout(this);
+        tabFrame.setPadding(dp(6), dp(6), dp(6), dp(6));
+        tabFrame.setBackground(Ui.round(this, 0xF50C1913, dp(30), Ui.LINE_STRONG, dp(1)));
+        tabFrame.setElevation(dp(12));
+        tabFrame.setClipChildren(false);
+        tabFrame.setClipToPadding(false);
+
+        tabIndicator = new View(this);
+        tabIndicator.setBackground(Ui.round(this, 0x2E3BE0A0, dp(22), Ui.LINE_STRONG, 0));
+        tabIndicator.setAlpha(0f);
+        tabFrame.addView(tabIndicator, new FrameLayout.LayoutParams(dp(40), dp(40)));
+
+        tabRow = rowBox();
 
         String[] names = {"主页", "节点", "日志", "我的"};
         int[] icons = {IconView.HOME, IconView.NODE, IconView.LOG, IconView.USER};
 
         for (int i = 0; i < 4; i++) {
-            final int idx = i;
             Tab tab = new Tab();
             tab.root = colBox();
             tab.root.setGravity(Gravity.CENTER);
             tab.root.setPadding(dp(4), dp(9), dp(4), dp(7));
             tab.icon = new IconView(this, icons[i], Ui.DIM);
-            tab.label = Ui.tv(this, names[i], 10.5f, Ui.DIM, Ui.MED);
-            tab.label.setPadding(0, dp(3), 0, 0);
+            tab.label = Ui.tv(this, names[i], 11.5f, Ui.DIM, Ui.MED);
+            tab.label.setGravity(Gravity.CENTER);
+            tab.label.setIncludeFontPadding(false);
+            tab.label.setPadding(0, dp(4), 0, 0);
             tab.root.addView(tab.icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
-            tab.root.addView(tab.label);
-            tab.root.setOnClickListener(v -> setTab(idx));
+            tab.root.addView(tab.label, new LinearLayout.LayoutParams(MP, WC));
             tabs[i] = tab;
-            bar.addView(tab.root, new LinearLayout.LayoutParams(0, WC, 1f));
+            tabRow.addView(tab.root, new LinearLayout.LayoutParams(0, WC, 1f));
         }
-        return bar;
+        tabRow.setOnTouchListener(this::onTabTouch);
+        tabFrame.addView(tabRow, new FrameLayout.LayoutParams(MP, WC));
+
+        tabRow.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            float w = r - l;
+            if (w <= 0) return;
+            boolean first = tabRowW <= 0;
+            if (!first && Math.abs(w - tabRowW) < 0.5f) return;
+            tabRowW = w;
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tabIndicator.getLayoutParams();
+            lp.width = Math.round(w / 4f);
+            lp.height = b - t;
+            tabIndicator.setLayoutParams(lp);
+            indW = w / 4f;
+            indX = Math.max(0f, tabIndex * indW);
+            if (first) {
+                applyIndicator(indX, indW);
+                tabIndicator.animate().alpha(1f).setDuration(220).start();
+            } else {
+                slideIndicatorTo(tabIndex);
+            }
+        });
+        return tabFrame;
+    }
+
+    // ---------------- 底部滑块 ----------------
+
+    private boolean onTabTouch(View v, MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                tabDownX = e.getX();
+                tabDownY = e.getY();
+                tabLastX = tabDownX;
+                tabDragging = false;
+                tabLocked = false;
+                hapticIdx = -1;
+                ui.removeCallbacks(tabLongPress);
+                ui.postDelayed(tabLongPress, 320);
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                tabLastX = e.getX();
+                float dx = tabLastX - tabDownX;
+                float dy = e.getY() - tabDownY;
+                if (tabDragging) {
+                    dragIndicatorTo(tabLastX);
+                } else if (Math.abs(dx) > dp(8) && Math.abs(dx) > Math.abs(dy)) {
+                    // 直接横向滑动就接管：滑块跟着手指走，不必等长按
+                    enterTabDrag(false);
+                    dragIndicatorTo(tabLastX);
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+                ui.removeCallbacks(tabLongPress);
+                if (tabDragging) {
+                    settleTabs(true);
+                } else if (!tabLocked && tabRowW > 0) {
+                    float slot = tabRowW / 4f;
+                    int idx = (int) Math.floor(tabLastX / slot);
+                    setTab(Math.max(0, Math.min(3, idx)));
+                }
+                tabLocked = false;
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                ui.removeCallbacks(tabLongPress);
+                tabLocked = false;
+                if (tabDragging) settleTabs(false);
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void enterTabDrag(boolean lift) {
+        if (tabRowW <= 0 || tabDragging) return;
+        tabDragging = true;
+        tabLocked = true;
+        ui.removeCallbacks(tabLongPress);
+        float slot = tabRowW / 4f;
+        float x = clamp(tabDownX - slot / 2f, 0f, tabRowW - slot);
+        tabFrame.animate().translationY(-dp(lift ? 5 : 3)).setDuration(140).start();
+        tabIndicator.animate().scaleX(1.14f).scaleY(1.14f).setDuration(150).start();
+        if (lift) tabRow.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        animateIndicator(x, slot, lift ? 150 : 120, null);
+    }
+
+    private void dragIndicatorTo(float fingerX) {
+        if (tabRowW <= 0) return;
+        if (indAnim != null) {
+            ValueAnimator old = indAnim;
+            indAnim = null;
+            old.cancel();
+        }
+        float slot = tabRowW / 4f;
+        float x = clamp(fingerX - slot / 2f, 0f, tabRowW - slot);
+        applyIndicator(x, slot);
+        int prospect = Math.max(0, Math.min(3, Math.round(x / slot)));
+        if (prospect == tabIndex) {
+            hapticIdx = -1;
+        } else if (prospect != hapticIdx) {
+            hapticIdx = prospect;
+            tickHaptic();
+        }
+    }
+    private void tickHaptic() {
+        try {
+            if (vib == null) vib = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (vib == null || !vib.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                vib.vibrate(VibrationEffect.createOneShot(12, 70));
+            } else {
+                vib.vibrate(12);
+            }
+        } catch (Throwable ignored) {
+            tabRow.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        }
+    }
+
+    private void settleTabs(boolean commit) {
+        tabDragging = false;
+        if (tabFrame != null) tabFrame.animate().translationY(0f).setDuration(180).start();
+        if (tabIndicator != null) tabIndicator.animate().scaleX(1f).scaleY(1f).setDuration(190).start();
+        if (tabRowW <= 0) return;
+        float slot = tabRowW / 4f;
+        int idx = Math.round(indX / slot);
+        if (!commit) idx = tabIndex;
+        final int target = Math.max(0, Math.min(3, idx));
+        animateIndicator(target * slot, slot, 190, () -> setTab(target));
+    }
+
+    private void slideIndicatorTo(int i) {
+        if (tabRowW <= 0) return;
+        float slot = tabRowW / 4f;
+        animateIndicator(i * slot, slot, 280, null);
+    }
+
+    private void applyIndicator(float x, float w) {
+        indX = x;
+        indW = w;
+        if (tabIndicator == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tabIndicator.getLayoutParams();
+        int wi = Math.max(1, Math.round(w));
+        if (lp.width != wi) {
+            lp.width = wi;
+            tabIndicator.setLayoutParams(lp);
+        }
+        tabIndicator.setTranslationX(x);
+        paintTabs();
+    }
+
+    private void paintTabs() {
+        if (tabRowW <= 0) return;
+        float slot = tabRowW / 4f;
+        for (int i = 0; i < 4; i++) {
+            if (tabs[i] == null) continue;
+            float a = i * slot;
+            float b = a + slot;
+            float ov = Math.min(b, indX + indW) - Math.max(a, indX);
+            float t = Math.max(0f, Math.min(1f, ov / Math.min(slot, Math.max(1f, indW))));
+            if (i == tabIndex) t = Math.max(t, 0.34f);
+            tabs[i].icon.setColor(blend(Ui.DIM, Ui.JADE, t));
+            tabs[i].icon.setScaleX(0.9f + 0.12f * t);
+            tabs[i].icon.setScaleY(0.9f + 0.12f * t);
+            tabs[i].label.setTextColor(blend(Ui.DIM, Ui.JADE, t * 0.95f));
+            tabs[i].label.setAlpha(0.7f + 0.3f * t);
+        }
+    }
+
+    private int blend(int c1, int c2, float t) {
+        t = Math.max(0f, Math.min(1f, t));
+        int r = (int) (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * t);
+        int g = (int) (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * t);
+        int b = (int) (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * t);
+        int a = (int) (Color.alpha(c1) + (Color.alpha(c2) - Color.alpha(c1)) * t);
+        return Color.argb(a, r, g, b);
+    }
+
+    private float clamp(float v, float lo, float hi) {
+        if (hi <= lo) return lo;
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private void animateIndicator(final float tx, final float tw, long dur, final Runnable end) {
+        if (indAnim != null) {
+            ValueAnimator old = indAnim;
+            indAnim = null;
+            old.cancel();
+        }
+        final float sx = indX;
+        final float sw = indW;
+        if (tabRowW <= 0 || dur <= 0) {
+            applyIndicator(tx, tw);
+            if (end != null) end.run();
+            return;
+        }
+        final ValueAnimator v = ValueAnimator.ofFloat(0f, 1f);
+        v.setDuration(dur);
+        v.setInterpolator(new android.view.animation.DecelerateInterpolator(1.7f));
+        v.addUpdateListener(a -> {
+            float t = (float) a.getAnimatedValue();
+            applyIndicator(sx + (tx - sx) * t, sw + (tw - sw) * t);
+        });
+        v.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator a) {
+                if (indAnim != v) return;
+                indAnim = null;
+                if (end != null) end.run();
+            }
+        });
+        indAnim = v;
+        v.start();
     }
 
     private void setTab(int i) {
         boolean changed = tabIndex != i;
         tabIndex = i;
+        slideIndicatorTo(i);
         for (int k = 0; k < 4; k++) {
             boolean on = k == i;
             if (on) {
@@ -799,15 +1041,6 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
                 }
             } else {
                 pages[k].setVisibility(View.GONE);
-            }
-            tabs[k].icon.setColor(on ? Ui.JADE : Ui.DIM);
-            tabs[k].label.setTextColor(on ? Ui.JADE : Ui.DIM);
-            tabs[k].root.setBackground(on
-                    ? Ui.round(this, Ui.JADE_DIM, dp(22), Ui.LINE_STRONG, 0) : null);
-            if (on) {
-                tabs[k].root.setScaleX(0.92f);
-                tabs[k].root.setScaleY(0.92f);
-                tabs[k].root.animate().scaleX(1f).scaleY(1f).setDuration(220).start();
             }
         }
         if (i == 2) {
@@ -1980,6 +2213,10 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
     }
 
     private boolean handleUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        // 同一台节点上的链接交给 WebView 自己处理：它带 Cookie，
+        // /dl/ 会走 onDownloadStart → DownloadManager 直接落到「下载」目录。
+        if (!base.isEmpty() && url.startsWith(base)) return false;
         if (url.contains("/dl/") || url.contains("/raw?")) {
             try {
                 Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));

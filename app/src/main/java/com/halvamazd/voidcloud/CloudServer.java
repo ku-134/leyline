@@ -401,7 +401,10 @@ public class CloudServer {
         }
 
         if (path.startsWith("/dl/")) {
-            String[] seg = path.split("/", 3);
+            // 注意：Java 的 split(sep, limit) 的 limit 是「最多几个元素」，
+            // 所以要用 4 才能把 /dl/<票据>/<文件名> 切成 ["", "dl", 票据, 文件名]。
+            // 用 3 会把文件名并进票据里，签名一验就对不上，下载全部 403。
+            String[] seg = path.split("/", 4);
             String tok = seg.length >= 3 ? seg[2] : "";
             String rel = q.get("p");
             boolean inline = "1".equals(q.get("i"));
@@ -419,7 +422,7 @@ public class CloudServer {
         }
 
         if (path.startsWith("/dlz/")) {
-            String[] seg = path.split("/", 3);
+            String[] seg = path.split("/", 4);
             String toksig = seg.length >= 3 ? seg[2] : "";
             int dot = toksig.indexOf('.');
             long exp = 0;
@@ -898,19 +901,31 @@ public class CloudServer {
         long start = 0, end = size - 1;
         int code = 200;
         if (range != null && range.startsWith("bytes=")) {
-            try {
-                String r = range.substring(6);
-                int dash = r.indexOf('-');
+            String r = range.substring(6).trim();
+            int dash = r.indexOf('-');
+            if (dash >= 0 && r.indexOf(',') < 0 && size > 0) {
                 String a = r.substring(0, dash).trim();
                 String b = r.substring(dash + 1).trim();
-                if (!a.isEmpty()) start = Long.parseLong(a);
-                if (!b.isEmpty()) end = Long.parseLong(b);
-                if (start > end || start >= size) {
-                    head(out, 416, "text/plain", 0, false, "Content-Range: bytes */" + size + "\r\n");
-                    return;
+                try {
+                    long from;
+                    long to;
+                    if (a.isEmpty()) {
+                        long tail = Long.parseLong(b);
+                        from = Math.max(0, size - tail);
+                        to = size - 1;
+                    } else {
+                        from = Long.parseLong(a);
+                        to = b.isEmpty() ? size - 1 : Math.min(Long.parseLong(b), size - 1);
+                    }
+                    if (from < 0 || from >= size || from > to) {
+                        head(out, 416, "text/plain", 0, false, "Content-Range: bytes */" + size + "\r\n");
+                        return;
+                    }
+                    start = from;
+                    end = to;
+                    code = 206;
+                } catch (Exception ignored) {
                 }
-                code = 206;
-            } catch (Exception ignored) {
             }
         }
         long len = end - start + 1;
@@ -927,7 +942,12 @@ public class CloudServer {
         head(out, code, type, len, false, extra.toString());
         if (headOnly) return;
         try (FileInputStream fi = new FileInputStream(f)) {
-            fi.skip(start);
+            long skipped = 0;
+            while (skipped < start) {
+                long k = fi.skip(start - skipped);
+                if (k <= 0) break;
+                skipped += k;
+            }
             byte[] buf = new byte[131072];
             long left = len;
             while (left > 0) {
