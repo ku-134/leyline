@@ -93,3 +93,16 @@ sh app/build.sh
 - **v4.2.4**：底栏拖动时按格判定，落到非当前页即触发一次轻震；图标下文字居中并加大到 11.5sp；当前页保留 34% 淡高亮；拖动时滑块放大 1.14 倍溢出导航条，呈悬浮感。
 - **v4.2.3**：修正中心判定导致的「主页永远选不到」，改为按滑块左边缘吸附；拖动时取消进行中的动画，不再和手指打架；横滑也会有上移反馈。
 - **v4.2.1**：修复 Java 版服务端下载票据解析（split 按次数 vs 按元素），下载不再 403。
+
+## 预埋设置项（暂无设置页，代码可直接读写）
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `tab_haptic` | bool | true | 底栏拖动经过新页面时是否轻震 |
+| `skip_pass` | bool | true | 连接节点时跳过口令弹窗，自动用下一条口令握手；失败了再弹窗让人改 |
+| `pass_phrase` | string | 世界树 | 自动握手用的口令 |
+
+对应入口：`MainActivity.setTabHapticEnabled/isTabHapticEnabled`、`setSkipPassEnabled/isSkipPassEnabled`、`setPassPhrase/getPassPhrase`。
+
+服务端口令：Java 版目前写死在 `CloudServer.PASS`；Python 版可用 `CLOUD_PASS` 环境变量改，两边协议一致。
+
+- **v4.3.0**：新增口令跳过策略（默认自动尝试「世界树」，失败回落到弹窗并预填）；设置项预留。

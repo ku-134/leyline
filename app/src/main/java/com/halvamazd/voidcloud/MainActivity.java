@@ -916,17 +916,31 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             tickHaptic();
         }
     }
+    public boolean isTabHapticEnabled() {
+        return prefs().getBoolean("tab_haptic", true);
+    }
+    public void setTabHapticEnabled(boolean on) {
+        prefs().edit().putBoolean("tab_haptic", on).apply();
+    }
     private void tickHaptic() {
+        if (!isTabHapticEnabled()) return;
         try {
             if (vib == null) vib = (Vibrator) getSystemService(VIBRATOR_SERVICE);
-            if (vib == null || !vib.hasVibrator()) return;
-            if (Build.VERSION.SDK_INT >= 26) {
-                vib.vibrate(VibrationEffect.createOneShot(12, 70));
-            } else {
-                vib.vibrate(12);
+            if (vib != null && vib.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    int amp = vib.hasAmplitudeControl() ? 170 : VibrationEffect.DEFAULT_AMPLITUDE;
+                    vib.vibrate(VibrationEffect.createOneShot(26, amp));
+                } else {
+                    vib.vibrate(26);
+                }
+                return;
             }
         } catch (Throwable ignored) {
-            tabRow.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        }
+        try {
+            tabRow.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY,
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1589,11 +1603,34 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
 
     // ---------------- 连接 ----------------
 
+    public boolean isSkipPassEnabled() {
+        return prefs().getBoolean("skip_pass", true);
+    }
+    public void setSkipPassEnabled(boolean on) {
+        prefs().edit().putBoolean("skip_pass", on).apply();
+    }
+    public String getPassPhrase() {
+        String p = prefs().getString("pass_phrase", "世界树");
+        return p == null ? "世界树" : p;
+    }
+    public void setPassPhrase(String p) {
+        prefs().edit().putString("pass_phrase", p == null || p.trim().isEmpty() ? "世界树" : p.trim()).apply();
+    }
+    private void startConnect(final Node n) {
+        if (n == null) return;
+        if (!isSkipPassEnabled()) {
+            showPassOverlay(n);
+            return;
+        }
+        log(1, "跳过口令，自动尝试「" + getPassPhrase() + "」");
+        auth(n.url, getPassPhrase(), true);
+    }
     private void showPassOverlay(final Node n) {
         LinearLayout card = openOverlay("连接地脉节点");
         if (card == null) return;
         addBody(card, Ui.tv(this, "要连的是 " + n.host + ":" + n.port, 12, Ui.MUTED, Ui.MONO));
         final EditText pw = inputBox("口令", true, false);
+        pw.setText(getPassPhrase());
         addBody(card, pw);
         addBody(card, Ui.tv(this, "口令只在本机与节点之间传递。", 10.5f, Ui.DIM, Ui.SANS));
         addActions(card, "取消", "连接", () -> {
@@ -1630,7 +1667,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
                 saveNodes();
                 renderNodes();
             }
-            showPassOverlay(exist);
+            startConnect(exist);
         });
     }
 
@@ -1653,16 +1690,19 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
                         prefs().edit().remove("session").apply();
                         setState(ST_OFF);
                         log(2, "会话已失效，需要重新输入口令");
-                        showPassOverlay(n);
+                        startConnect(n);
                     }
                 });
             });
             return;
         }
-        showPassOverlay(n);
+        startConnect(n);
     }
 
     private void auth(final String target, final String pass) {
+        auth(target, pass, false);
+    }
+    private void auth(final String target, final String pass, final boolean askOnFail) {
         setState(ST_CONNECTING);
         log(1, "向 " + hostOf(target) + " 发起握手");
         final long t0 = System.currentTimeMillis();
@@ -1674,9 +1714,17 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
                 ui.post(() -> {
                     setState(ST_FAIL);
                     log(3, "握手失败：" + (msg == null ? "对方没有说话" : msg));
-                    ui.postDelayed(() -> {
-                        if (base.isEmpty()) setState(ST_OFF);
-                    }, 2600);
+                    if (askOnFail) {
+                        final Node fn = findNode(target);
+                        ui.postDelayed(() -> {
+                            if (base.isEmpty()) setState(ST_OFF);
+                            if (fn != null) showPassOverlay(fn);
+                        }, 700);
+                    } else {
+                        ui.postDelayed(() -> {
+                            if (base.isEmpty()) setState(ST_OFF);
+                        }, 2600);
+                    }
                 });
                 return;
             }
@@ -1689,9 +1737,17 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
                 ui.post(() -> {
                     setState(ST_FAIL);
                     log(3, "口令验证没通过：" + (msg == null ? "未知原因" : msg));
-                    ui.postDelayed(() -> {
-                        if (base.isEmpty()) setState(ST_OFF);
-                    }, 2600);
+                    if (askOnFail) {
+                        final Node fn = findNode(target);
+                        ui.postDelayed(() -> {
+                            if (base.isEmpty()) setState(ST_OFF);
+                            if (fn != null) showPassOverlay(fn);
+                        }, 700);
+                    } else {
+                        ui.postDelayed(() -> {
+                            if (base.isEmpty()) setState(ST_OFF);
+                        }, 2600);
+                    }
                 });
                 return;
             }
