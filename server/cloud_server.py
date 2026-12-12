@@ -16,6 +16,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -445,6 +446,25 @@ def page_html():
 PROBE_HEADER = 'X-VoidCloud-Probe'
 PROBE_VALUE = 'nahida'
 PASS_PHRASE = os.environ.get('CLOUD_PASS', '世界树')
+DEVICE_NAME = os.environ.get('CLOUD_NAME', '地脉直连')
+DEVICE_FILE = os.path.join(os.path.expanduser('~'), '.leyline_device')
+def device_id():
+    env = os.environ.get('CLOUD_DEVICE')
+    if env:
+        return env.strip()
+    try:
+        v = open(DEVICE_FILE).read().strip()
+        if v:
+            return v
+    except OSError:
+        pass
+    v = uuid.uuid4().hex[:16]
+    try:
+        open(DEVICE_FILE, 'w').write(v)
+    except OSError:
+        pass
+    return v
+DEVICE_ID = device_id()
 SESSION_TTL = 7 * 86400
 SESSIONS = {}
 CHALLENGES = {}
@@ -585,7 +605,8 @@ class Handler(BaseHTTPRequestHandler):
             if (self.headers.get(PROBE_HEADER) or '') != PROBE_VALUE:
                 self._json({'error': 'not found'}, 404)
                 return
-            self._json({'app': 'voidcloud', 'name': '地脉直连', 'api': 2})
+            self._json({'app': 'voidcloud', 'name': DEVICE_NAME, 'api': 2,
+                        'engine': 'python', 'device': DEVICE_ID})
             return
         if path == '/api/dl':
             rel = q.get('path', [''])[0]
@@ -729,7 +750,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(q.get('path', [''])[0], 'dl' not in q)
             return
         if path == '/api/info':
-            self._json({'root': ROOT, 'port': PORT, 'uptime': int(time.time() - START)})
+            self._json({'root': ROOT, 'port': PORT, 'uptime': int(time.time() - START),
+                        'name': DEVICE_NAME, 'api': 2, 'engine': 'python',
+                        'device': DEVICE_ID, 'files': os.path.isdir(ROOT)})
             return
         self._json({'error': 'not found'}, 404)
 

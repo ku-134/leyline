@@ -106,3 +106,13 @@ sh app/build.sh
 服务端口令：Java 版目前写死在 `CloudServer.PASS`；Python 版可用 `CLOUD_PASS` 环境变量改，两边协议一致。
 
 - **v4.3.0**：新增口令跳过策略（默认自动尝试「世界树」，失败回落到弹窗并预填）；设置项预留。
+
+## 与 App 的兼容（2026-12-12 对齐）
+App 与 Python 服务端说同一套协议，可以混用：App 连 Python 节点、App 的 Java 节点被别的 App 连，都成立。
+本次对齐补齐了三处字段，App 侧无需再判断「对方是哪种服务端」：
+- `/api/ping` 与 `/api/info` 现在都返回 `device`，App 能据此把同一台机器的多个 IP 合并成一个节点
+- `/api/info` 补上 `name` / `api` / `engine` / `files`，与 Java 版字段一致
+- 设备标识首次启动生成，落在 `~/.leyline_device`，也可用环境变量固定
+环境变量：`CLOUD_PASS`（口令，默认世界树）、`CLOUD_NAME`（节点名，默认地脉直连）、`CLOUD_DEVICE`（固定设备标识）。
+
+- **v4.3.1（服务端）**：Python 版补齐 device/engine 字段，与 App 4.3.0 完全对齐。
