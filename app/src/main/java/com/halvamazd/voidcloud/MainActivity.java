@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -31,6 +32,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.DownloadListener;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -162,6 +164,12 @@ public class MainActivity extends Activity {
     private TextView headerTitle;
     private TextView headerSub;
     private FrameLayout filesPage;
+    private TextView filePathTitle;
+    private View fileBackBtn;
+    private TextView fileSideLbl;
+    private FrameLayout downloadsPage;
+    private LinearLayout downloadsList;
+    private boolean previewMode;
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
 
@@ -559,7 +567,7 @@ public class MainActivity extends Activity {
         homeList = colBox();
         box.addView(homeList);
 
-        sc.addView(centeredWrap(box), new ScrollView.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
     }
 
@@ -663,7 +671,7 @@ public class MainActivity extends Activity {
         manual.setOnClickListener(v -> showManualOverlay());
         box.addView(manual, top(12));
 
-        sc.addView(centeredWrap(box), new ScrollView.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
     }
 
@@ -690,7 +698,7 @@ public class MainActivity extends Activity {
         logScroll.setBackground(Ui.round(this, Ui.LOG_BG, dp(15), Ui.LINE, dp(1)));
         logList = colBox();
         logList.setPadding(dp(11), dp(10), dp(11), dp(12));
-        logScroll.addView(logList, new ScrollView.LayoutParams(MP, WC));
+        logScroll.addView(logList, new FrameLayout.LayoutParams(MP, WC));
 
         page.addView(logScroll, new LinearLayout.LayoutParams(MP, 0, 1f));
 
@@ -733,6 +741,8 @@ public class MainActivity extends Activity {
         list.addView(aboutRowValue(IconView.SCAN, "已知节点", aboutNodes));
 list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         list.addView(aboutDivider());
+        list.addView(drawerItem(IconView.REFRESH, "下载管理", "查看并打开 App 下载的文件", this::showDownloadsPage, false));
+        list.addView(aboutDivider());
         aboutPerm = Ui.tv(this, "未授予", 11.5f, Ui.GOLD, Ui.MONO);
         list.addView(aboutRowValue(IconView.LOCK, "存储权限", aboutPerm));
         list.addView(aboutDivider());
@@ -744,7 +754,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         foot.setPadding(0, dp(26), 0, dp(10));
         box.addView(foot);
 
-        sc.addView(centeredWrap(box), new ScrollView.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
     }
 
@@ -1503,6 +1513,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
 
     private LinearLayout openOverlay(String title) {
         if (overlayLayer == null) return null;
+        overlayLayer.bringToFront();
         overlayLayer.removeAllViews();
         overlayLayer.setVisibility(View.VISIBLE);
 
@@ -2179,20 +2190,31 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(14), dp(8), dp(14), dp(8));
 
-        bar.addView(iconButton(IconView.BACK, this::hideFiles),
-                new LinearLayout.LayoutParams(dp(38), dp(38)));
+        fileBackBtn = iconButton(IconView.BACK, this::fileBack);
+        fileBackBtn.setVisibility(View.GONE);
+        bar.addView(fileBackBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
 
-        TextView title = Ui.tv(this, "文件站", 15, Ui.TEXT, Ui.BOLD);
-        title.setGravity(Gravity.CENTER);
-        bar.addView(title, new LinearLayout.LayoutParams(0, WC, 1f));
+        fileSideLbl = Ui.tv(this, "左", 10, Ui.DIM, Ui.MONO);
+        fileSideLbl.setPadding(dp(6), dp(3), dp(6), dp(3));
+        bar.addView(fileSideLbl);
+        filePathTitle = Ui.tv(this, "文件站", 13, Ui.TEXT, Ui.MED);
+        filePathTitle.setSingleLine(true);
+        filePathTitle.setEllipsize(TextUtils.TruncateAt.START);
+        filePathTitle.setPadding(dp(8), 0, dp(8), 0);
+        bar.addView(filePathTitle, new LinearLayout.LayoutParams(0, WC, 1f));
 
         bar.addView(iconButton(IconView.REFRESH, () -> {
             if (web != null) web.reload();
         }), new LinearLayout.LayoutParams(dp(38), dp(38)));
+        TextView moreTv = Ui.tv(this, "⋯", 20, Ui.MUTED, Ui.MED);
+        moreTv.setGravity(Gravity.CENTER);
+        moreTv.setOnClickListener(v -> showFileMore());
+        bar.addView(moreTv, new LinearLayout.LayoutParams(dp(38), dp(38)));
         col.addView(bar);
 
         web = new WebView(this);
         setupWeb();
+        web.addJavascriptInterface(new JsBridge(), "VoidApp");
         col.addView(web, new LinearLayout.LayoutParams(MP, 0, 1f));
 
         filesPage.addView(col, new FrameLayout.LayoutParams(MP, MP));
@@ -2218,6 +2240,15 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         cm.setAcceptThirdPartyCookies(web, true);
 
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                boolean root = base != null && !base.isEmpty()
+                        && (url.equals(base) || url.equals(base + "/"));
+                setPreviewMode(!root);
+                if (root) {
+                    web.evaluateJavascript("try{VC.where()}catch(e){}", null);
+                }
+            }
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                 return handleUrl(req.getUrl() == null ? "" : req.getUrl().toString());
@@ -2268,6 +2299,215 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         });
     }
 
+    private void fileBack() {
+        if (previewMode) {
+            js("VC.closePreview()");
+            return;
+        }
+        if (web != null && web.canGoBack()) {
+            web.goBack();
+            return;
+        }
+        hideFiles();
+    }
+    private void js(String code) {
+        if (web == null) return;
+        web.evaluateJavascript("try{" + code + "}catch(e){}", null);
+    }
+    private void setPreviewMode(boolean on) {
+        previewMode = on;
+        if (fileBackBtn != null) fileBackBtn.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
+    private void showFileMore() {
+        LinearLayout card = openOverlay("文件站");
+        if (card == null) return;
+        card.addView(drawerItem(IconView.LINK, "下载管理", "查看并打开 App 下载的文件", () -> {
+            hideOverlay();
+            showDownloadsPage();
+        }, false));
+        card.addView(drawerItem(IconView.SCAN, "搜索", "在当前目录里找文件", () -> {
+            hideOverlay();
+            js("VC.search()");
+        }, false));
+        card.addView(drawerItem(IconView.PLUS, "新建 / 上传", "建文件夹、空文件或传文件上来", () -> {
+            hideOverlay();
+            js("VC.neu()");
+        }, false));
+        card.addView(drawerItem(IconView.CHEV, "同步到另一栏", "把这一栏的目录带到另一边", () -> {
+            hideOverlay();
+            js("VC.sync()");
+        }, false));
+        card.addView(drawerItem(IconView.HOME, "快捷目录", "常用路径一键跳转", () -> {
+            hideOverlay();
+            js("VC.shortcut()");
+        }, false));
+        card.addView(drawerItem(IconView.BACK, "退出文件站", "回到 App 主页", () -> {
+            hideOverlay();
+            hideFiles();
+        }, false));
+        addActions(card, "关闭", "更多", () -> {
+            hideOverlay();
+            js("VC.more()");
+        });
+    }
+    private void showDownloadsPage() {
+        if (downloadsPage == null) buildDownloadsPage();
+        renderDownloads();
+        downloadsPage.setVisibility(View.VISIBLE);
+        if (tabBar != null) tabBar.setVisibility(View.GONE);
+    }
+    private void hideDownloadsPage() {
+        if (downloadsPage != null) downloadsPage.setVisibility(View.GONE);
+        boolean fileOn = filesPage != null && filesPage.getVisibility() == View.VISIBLE;
+        if (tabBar != null && !fileOn) tabBar.setVisibility(View.VISIBLE);
+    }
+    private void buildDownloadsPage() {
+        downloadsPage = new FrameLayout(this);
+        downloadsPage.setBackgroundColor(Ui.BG);
+        LinearLayout col = colBox();
+        View pad = new View(this);
+        col.addView(pad, new LinearLayout.LayoutParams(MP, statusBarHeight()));
+        LinearLayout bar = rowBox();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        bar.addView(iconButton(IconView.BACK, this::hideDownloadsPage),
+                new LinearLayout.LayoutParams(dp(38), dp(38)));
+        TextView t = Ui.tv(this, "下载管理", 14, Ui.TEXT, Ui.BOLD);
+        t.setGravity(Gravity.CENTER);
+        bar.addView(t, new LinearLayout.LayoutParams(0, WC, 1f));
+        bar.addView(iconButton(IconView.REFRESH, this::renderDownloads),
+                new LinearLayout.LayoutParams(dp(38), dp(38)));
+        col.addView(bar);
+        ScrollView sc = new ScrollView(this);
+        downloadsList = colBox();
+        downloadsList.setPadding(dp(12), dp(6), dp(12), dp(24));
+        sc.addView(downloadsList, new FrameLayout.LayoutParams(MP, WC));
+        col.addView(sc, new LinearLayout.LayoutParams(MP, 0, 1f));
+        downloadsPage.addView(col, new FrameLayout.LayoutParams(MP, MP));
+        root.addView(downloadsPage, new FrameLayout.LayoutParams(MP, MP));
+        downloadsPage.setVisibility(View.GONE);
+    }
+    private void renderDownloads() {
+        if (downloadsList == null) return;
+        downloadsList.removeAllViews();
+        final DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+        int count = 0;
+        try {
+            Cursor c = dm.query(new DownloadManager.Query().setFilterByStatus(
+                    DownloadManager.STATUS_RUNNING | DownloadManager.STATUS_PENDING | DownloadManager.STATUS_PAUSED
+                            | DownloadManager.STATUS_SUCCESSFUL | DownloadManager.STATUS_FAILED));
+            while (c != null && c.moveToNext()) {
+                final long id = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID));
+                String nm = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE));
+                int st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                long done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                long total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                String state = st == DownloadManager.STATUS_SUCCESSFUL ? "已完成"
+                        : st == DownloadManager.STATUS_RUNNING ? "下载中 " + fmtSize(done) + " / " + fmtSize(total)
+                        : st == DownloadManager.STATUS_FAILED ? "失败" : "等待中";
+                downloadsList.addView(drawerItem(IconView.LINK, nm == null ? "文件" : nm, state,
+                        () -> openDownloaded(dm, id, st), false));
+                count++;
+            }
+            if (c != null) c.close();
+        } catch (Exception ignored) {
+        }
+        if (count == 0) {
+            TextView e = Ui.tv(this, "还没有下载过文件。", 12, Ui.DIM, Ui.SANS);
+            e.setPadding(dp(10), dp(26), dp(10), dp(26));
+            downloadsList.addView(e);
+        }
+    }
+    private void showDownloads() {
+        LinearLayout card = openOverlay("下载管理");
+        if (card == null) return;
+        final DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+        int count = 0;
+        try {
+            Cursor c = dm.query(new DownloadManager.Query().setFilterByStatus(
+                    DownloadManager.STATUS_RUNNING | DownloadManager.STATUS_PENDING | DownloadManager.STATUS_PAUSED
+                            | DownloadManager.STATUS_SUCCESSFUL | DownloadManager.STATUS_FAILED));
+            while (c != null && c.moveToNext()) {
+                final long id = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID));
+                String nm = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE));
+                int st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                long done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                long total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                String state = st == DownloadManager.STATUS_SUCCESSFUL ? "已完成"
+                        : st == DownloadManager.STATUS_RUNNING ? "下载中 " + fmtSize(done) + " / " + fmtSize(total)
+                        : st == DownloadManager.STATUS_FAILED ? "失败" : "等待中";
+                card.addView(drawerItem(IconView.LINK, nm == null ? "文件" : nm, state,
+                        () -> openDownloaded(dm, id, st), false));
+                count++;
+            }
+            if (c != null) c.close();
+        } catch (Exception ignored) {
+        }
+        if (count == 0) {
+            TextView e = Ui.tv(this, "还没有下载过文件。", 12, Ui.DIM, Ui.SANS);
+            e.setPadding(dp(6), dp(16), dp(6), dp(16));
+            card.addView(e);
+        }
+        addActions(card, "关闭", "刷新", () -> {
+            hideOverlay();
+            showDownloads();
+        });
+    }
+    private void openDownloaded(DownloadManager dm, long id, int status) {
+        if (status != DownloadManager.STATUS_SUCCESSFUL) {
+            Toast.makeText(this, "还没下载完", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Uri u = dm.getUriForDownloadedFile(id);
+            if (u == null) {
+                Toast.makeText(this, "文件已被移动或删除", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(u, dm.getMimeTypeForDownloadedFile(id));
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "没有能打开它的应用", Toast.LENGTH_SHORT).show();
+        }
+    }
+    public class JsBridge {
+        @JavascriptInterface
+        public void setPath(final String p) {
+            runOnUiThread(() -> {
+                if (filePathTitle != null) filePathTitle.setText(p == null || p.isEmpty() ? "/" : p);
+            });
+        }
+        @JavascriptInterface
+        public void toast(final String s) {
+            runOnUiThread(() -> Toast.makeText(MainActivity.this, s == null ? "" : s, Toast.LENGTH_SHORT).show());
+        }
+        @JavascriptInterface
+        public void previewClosed() {
+            runOnUiThread(() -> {
+                setPreviewMode(false);
+                if (web != null) web.evaluateJavascript("try{VC.where()}catch(e){}", null);
+            });
+        }
+        @JavascriptInterface
+        public void setSide(final int side) {
+            runOnUiThread(() -> {
+                if (fileSideLbl != null) fileSideLbl.setText(side == 1 ? "右" : "左");
+            });
+        }
+        @JavascriptInterface
+        public void preview(final String path) {
+            runOnUiThread(() -> {
+                setPreviewMode(true);
+                if (filePathTitle == null) return;
+                String t = path == null ? "" : path;
+                int k = t.lastIndexOf('/');
+                if (k >= 0) t = t.substring(k + 1);
+                filePathTitle.setText(t);
+            });
+        }
+    }
     private boolean handleUrl(String url) {
         if (url == null || url.isEmpty()) return false;
         // 同一台节点上的链接交给 WebView 自己处理：它带 Cookie，
@@ -2525,7 +2765,15 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             closeDrawer();
             return;
         }
+        if (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE) {
+            hideDownloadsPage();
+            return;
+        }
         if (filesVisible()) {
+            if (previewMode) {
+                js("VC.closePreview()");
+                return;
+            }
             if (web != null && web.canGoBack()) web.goBack();
             else hideFiles();
             return;
