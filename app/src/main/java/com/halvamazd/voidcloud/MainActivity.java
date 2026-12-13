@@ -98,6 +98,7 @@ public class MainActivity extends Activity {
         int latency = -1;
         String device = "";
         String name = "";
+        String engine = "";
 
         Node(String u) {
             url = u;
@@ -180,7 +181,8 @@ public class MainActivity extends Activity {
     private boolean drawerOpen = false;
     private FrameLayout subLayer;
     private WorldTree nodeTree;
-    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc, nodeOpenBtn, enterBtn;
+    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc, nodeOpenBtn;
+    private View disconnectTile;
     private TextView localCount, lanCount;
     private LinearLayout localList, lanList;
     private int uptimeBase = -1;
@@ -296,6 +298,30 @@ public class MainActivity extends Activity {
         d = sb.toString();
         prefs().edit().putString("device_id", d).apply();
         return d;
+    }
+
+    private void publishIdentity() {
+        try {
+            java.io.File idf = new java.io.File(getExternalFilesDir(null), "leyline_device");
+            String id = deviceId();
+            boolean need = true;
+            if (idf.exists()) {
+                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(idf));
+                String old = r.readLine();
+                r.close();
+                need = old == null || !old.trim().equals(id);
+            }
+            if (need) {
+                java.io.FileWriter w = new java.io.FileWriter(idf, false);
+                w.write(id);
+                w.close();
+            }
+            java.io.File nf = new java.io.File(getExternalFilesDir(null), "leyline_name");
+            java.io.FileWriter w2 = new java.io.FileWriter(nf, false);
+            w2.write(android.os.Build.MODEL == null ? "地脉设备" : android.os.Build.MODEL);
+            w2.close();
+        } catch (Exception ignored) {
+        }
     }
 
     private LinearLayout colBox() {
@@ -434,6 +460,7 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         setTab(0);
+        publishIdentity();
         updateHome();
         updateStage();
         updateDrawer();
@@ -687,7 +714,8 @@ public class MainActivity extends Activity {
         acts.addView(actionTile(IconView.PLUS, "手动地址", this::showManualOverlay, false, false), alp);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, WC, 1f);
         blp.leftMargin = dp(8);
-        acts.addView(actionTile(IconView.X, "断开连接", this::disconnect, false, true), blp);
+        disconnectTile = actionTile(IconView.X, "断开连接", this::disconnect, false, true);
+        acts.addView(disconnectTile, blp);
         box.addView(acts);
 
         scanTitle = Ui.tv(this, "待机中", 11.5f, Ui.MUTED, Ui.MED);
@@ -714,8 +742,7 @@ public class MainActivity extends Activity {
 
         box.addView(hDivider(18));
 
-        enterBtn = primaryButton(base.isEmpty() ? "先连接一个节点" : "进入文件站", this::showFiles);
-        box.addView(enterBtn, top(14));
+
 
         sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
@@ -1499,10 +1526,21 @@ public class MainActivity extends Activity {
             heroName.setText("无主节点");
             heroIp.setText(scanning ? "正在扫描局域网…" : "等待地脉应答");
         }
-        if (enterBtn != null) enterBtn.setText(base.isEmpty() ? "先连接一个节点" : "进入文件站");
         if (goBtn != null) {
             if (!base.isEmpty()) goBtn.setText("进入文件站");
             else goBtn.setText(scanning ? "扫描中…" : "寻找地脉节点");
+        }
+        if (disconnectTile != null) {
+            boolean on = !base.isEmpty();
+            disconnectTile.setEnabled(on);
+            disconnectTile.setAlpha(on ? 1f : 0.35f);
+            disconnectTile.setOnClickListener(v -> {
+                if (base.isEmpty()) {
+                    Toast.makeText(this, "还没有连上节点", Toast.LENGTH_SHORT).show();
+                } else {
+                    disconnect();
+                }
+            });
         }
         String n = String.valueOf(nodes.size());
         if (statA != null) statA.setText(n);
@@ -1633,7 +1671,8 @@ public class MainActivity extends Activity {
                 active ? 0x663BE0A0 : Ui.LINE, dp(1)));
         card.addView(iconSquare(IconView.NODE, 36, Ui.JADE));
         LinearLayout col = colBox();
-        String nm = (first.name == null || first.name.isEmpty()) ? first.host : first.name;
+        String nm = (first.name == null || first.name.isEmpty())
+                ? "未命名设备" : first.name;
         TextView name = Ui.tv(this, nm, 14.5f, Ui.TEXT, Ui.BOLD);
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
@@ -1671,7 +1710,9 @@ public class MainActivity extends Activity {
             LinearLayout c = colBox();
             c.setPadding(dp(10), 0, 0, 0);
             c.addView(Ui.tv(this, n.host + ":" + n.port, 12.5f, Ui.TEXT, Ui.MED));
-            String meta = n.local ? "本机 · 直连" : "局域网";
+            String svc = "python".equals(n.engine) ? "Python 服务"
+                    : ("java".equals(n.engine) ? "APP 服务" : "未知服务");
+            String meta = svc + (n.local ? " · 本机直连" : " · 局域网");
             meta += n.latency >= 0 ? " · " + n.latency + "ms" : " · 待探测";
             c.addView(Ui.tv(this, meta, 10.5f, active ? Ui.JADE : Ui.MUTED, Ui.MONO));
             row.addView(c, new LinearLayout.LayoutParams(0, WC, 1f));
@@ -2310,6 +2351,8 @@ public class MainActivity extends Activity {
             n.port = p;
             n.device = dev;
             n.local = true;
+            n.engine = "java";
+            n.name = android.os.Build.MODEL;
             saveNodes();
             renderNodes();
             if (!url.equals(base)) auth(url, CloudServer.PASS);
@@ -2441,6 +2484,7 @@ public class MainActivity extends Activity {
                 final int ms = (int) (System.currentTimeMillis() - t0);
                 final String dev = jsonField(r, "device");
                 final String nm = jsonField(r, "name");
+                final String en = jsonField(r, "engine");
                 ui.post(() -> {
                     Node n = findNode(u);
                     if (n == null && dev != null && !dev.isEmpty()) {
@@ -2481,6 +2525,7 @@ public class MainActivity extends Activity {
                     if (n != null) {
                         if (dev != null && !dev.isEmpty()) n.device = dev;
                         if (nm != null && !nm.isEmpty()) n.name = nm;
+                        if (en != null && !en.isEmpty()) n.engine = en;
                         n.latency = ms;
                         n.local = isLocal(n.host);
                     }
@@ -3042,7 +3087,8 @@ public class MainActivity extends Activity {
         for (Node n : nodes) {
             sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\t')
                     .append(n.device == null ? "" : n.device).append('\t')
-                    .append(n.name == null ? "" : n.name).append('\n');
+                    .append(n.name == null ? "" : n.name).append('\t')
+                    .append(n.engine == null ? "" : n.engine).append('\n');
         }
         prefs().edit().putString("node_list", sb.toString()).apply();
     }
@@ -3060,6 +3106,7 @@ public class MainActivity extends Activity {
             n.local = p.length > 1 ? "1".equals(p[1]) : isLocal(n.host);
             n.device = p.length > 2 ? p[2] : "";
             n.name = p.length > 3 ? p[3] : "";
+            n.engine = p.length > 4 ? p[4] : "";
             if (n.local) {
                 boolean twin = false;
                 for (Node x : nodes) {

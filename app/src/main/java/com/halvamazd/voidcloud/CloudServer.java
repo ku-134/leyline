@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.os.Build;
 import android.os.Environment;
 import android.util.Base64;
 import android.webkit.MimeTypeMap;
@@ -63,6 +64,10 @@ public class CloudServer {
     private final File cache;
     private final byte[] secret;
     private final String deviceId;
+    private String deviceName() {
+        String m = Build.MODEL == null ? "地脉设备" : Build.MODEL;
+        return m.replace("\"", "");
+    }
     private final ExecutorService pool = Executors.newFixedThreadPool(8);
     private final Map<String, Long> challenges = new ConcurrentHashMap<>();
     private final Map<String, String> htmlCache = new HashMap<>();
@@ -234,7 +239,7 @@ public class CloudServer {
                 json(out, 404, "{\"error\":\"not found\"}");
                 return;
             }
-            json(out, 200, "{\"app\":\"voidcloud\",\"name\":\"地脉直连\",\"api\":2,\"device\":\""
+            json(out, 200, "{\"app\":\"voidcloud\",\"name\":\"" + deviceName() + "\",\"api\":2,\"device\":\""
                     + deviceId + "\"}");
             return;
         }
