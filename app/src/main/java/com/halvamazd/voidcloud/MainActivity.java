@@ -906,6 +906,9 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             updateNodeHero();
+            updateHome();
+            updateDrawer();
+            updateStage();
             if (!base.isEmpty() && uptimeBase >= 0 && uptimeAt > 0 && statC != null) {
                 int sec = (int) (uptimeBase + (SystemClock.elapsedRealtime() - uptimeAt) / 1000);
                 statC.setText(fmtUptime(sec));
@@ -1640,7 +1643,16 @@ public class MainActivity extends Activity {
                 String key = (n.device == null || n.device.isEmpty()) ? "h:" + n.host : n.device;
                 java.util.List<Node> g = groups.get(key);
                 if (g == null) { g = new java.util.ArrayList<>(); groups.put(key, g); }
-                g.add(n);
+                boolean dup = false;
+                for (int qi = 0; qi < g.size(); qi++) {
+                    Node old = g.get(qi);
+                    if (old.url.equals(n.url)) {
+                        if (n.latency >= 0 && (old.latency < 0 || n.latency < old.latency)) g.set(qi, n);
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) g.add(n);
             }
             for (java.util.Map.Entry<String, java.util.List<Node>> e : groups.entrySet()) {
                 java.util.List<Node> g = e.getValue();
@@ -2295,10 +2307,19 @@ public class MainActivity extends Activity {
 
     private void toggleServer() {
         if (ServerService.isRunning()) {
+            int p = ServerService.port();
             stopService(new Intent(this, ServerService.class));
             log(2, "本机服务端已停止");
-            if (base.startsWith("http://127.0.0.1")) disconnect();
-            else updateDrawer();
+            java.util.Iterator<Node> it = nodes.iterator();
+            while (it.hasNext()) {
+                Node n = it.next();
+                if (n.local && n.port == p) it.remove();
+            }
+            if (base.endsWith(":" + p)) disconnect();
+            saveNodes();
+            renderNodes();
+            updateNodeHero();
+            updateDrawer();
             Toast.makeText(this, "本机节点已停止", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -2464,6 +2485,13 @@ public class MainActivity extends Activity {
         ui.postDelayed(this::scanSubnets, 1500);
         ui.postDelayed(() -> {
             scanning = false;
+            java.util.Iterator<Node> it2 = nodes.iterator();
+            while (it2.hasNext()) {
+                Node n = it2.next();
+                if (!n.url.equals(base) && n.latency < 0) it2.remove();
+            }
+            saveNodes();
+            renderNodes();
             if (base.isEmpty()) setState(ST_OFF);
             log(nodes.isEmpty() ? 2 : 1,
                     nodes.isEmpty() ? "没有找到节点，检查一下守护进程" : "扫描完成，共 " + nodes.size() + " 个节点");
