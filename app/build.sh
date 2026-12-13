@@ -21,7 +21,7 @@ echo '== 2. 链接资源 =='
   --java "$OUT/gen" \
   -A "$PROJ/app/src/main/assets" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 56 --version-name 4.5.3 "$OUT/res.zip" || exit 1
+  --version-code 58 --version-name 4.5.5 "$OUT/res.zip" || exit 1
 
 echo '== 3. 编译 Java =='
 find "$PROJ/app/src/main/java" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"

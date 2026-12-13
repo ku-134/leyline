@@ -506,71 +506,72 @@ public class MainActivity extends Activity {
         ScrollView sc = new ScrollView(this);
         sc.setFillViewport(true);
         sc.setBackgroundColor(Ui.BG);
-
         LinearLayout box = colBox();
         box.setPadding(dp(18), dp(14), dp(18), dp(110));
 
-        FrameLayout card = new FrameLayout(this);
-        card.setBackground(Ui.grad(this, Ui.SURF2, Ui.SURF, dp(26), Ui.LINE_STRONG, dp(1)));
-        card.addView(new Widgets.Glow(this, Ui.JADE), new FrameLayout.LayoutParams(MP, MP));
-
-        LinearLayout body = colBox();
-        body.setPadding(dp(18), dp(10), dp(18), dp(16));
+        LinearLayout titleRow = rowBox();
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.addView(Ui.tv(this, "主页", 22, Ui.TEXT, Ui.BOLD));
+        TextView tag = Ui.tv(this, "LEYLINE", 9.5f, Ui.JADE, Ui.MONO);
+        tag.setPadding(dp(8), dp(3), dp(8), dp(3));
+        tag.setBackground(Ui.round(this, Ui.JADE_DIM, dp(7), Ui.LINE_STRONG, dp(1)));
+        LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(WC, WC);
+        tagLp.leftMargin = dp(9);
+        titleRow.addView(tag, tagLp);
+        box.addView(titleRow);
+        TextView subtitle = Ui.tv(this, "当前链路与地脉概况", 11, Ui.MUTED, Ui.SANS);
+        subtitle.setPadding(0, dp(4), 0, 0);
+        box.addView(subtitle);
 
         heroTree = new WorldTree(this);
-        body.addView(heroTree, new LinearLayout.LayoutParams(MP, dp(186)));
+        box.addView(heroTree, new LinearLayout.LayoutParams(MP, dp(168)));
 
         heroStatus = Ui.tv(this, "未连接 · STANDBY", 11.5f, Ui.MUTED, Ui.MONO);
         heroStatus.setGravity(Gravity.CENTER);
         heroStatus.setLetterSpacing(0.12f);
-        body.addView(heroStatus, top(2));
+        box.addView(heroStatus, top(8));
 
-        heroName = Ui.tv(this, "无主节点", 22, Ui.TEXT, Ui.BOLD);
+        heroName = Ui.tv(this, "无主节点", 24, Ui.TEXT, Ui.BOLD);
         heroName.setGravity(Gravity.CENTER);
-        body.addView(heroName, top(4));
+        box.addView(heroName, top(6));
 
         heroIp = Ui.tv(this, "等待地脉应答", 12, Ui.MUTED, Ui.MONO);
         heroIp.setGravity(Gravity.CENTER);
-        body.addView(heroIp, top(2));
+        box.addView(heroIp, top(4));
 
-        View topLine = new View(this);
-        topLine.setBackgroundColor(Ui.LINE);
-        body.addView(topLine, top(14));
+        View line = new View(this);
+        line.setBackgroundColor(Ui.LINE);
+        box.addView(line, top(18));
 
         statA = statValue("0");
         statB = statValue("—");
         statC = statValue("—");
         LinearLayout stats = rowBox();
         stats.setGravity(Gravity.CENTER_VERTICAL);
-        stats.setPadding(0, dp(12), 0, 0);
+        stats.setPadding(0, dp(12), 0, dp(4));
         stats.addView(statColumn(statA, "节点"));
         stats.addView(statDivider());
         stats.addView(statColumn(statB, "文件"));
         stats.addView(statDivider());
         stats.addView(statColumn(statC, "在线"));
-        body.addView(stats);
-
-        card.addView(body, new FrameLayout.LayoutParams(MP, WC));
-        box.addView(card, new LinearLayout.LayoutParams(MP, WC));
+        box.addView(stats);
 
         goBtn = primaryButton("寻找地脉节点", () -> {
             if (base.isEmpty()) discover();
             else showFiles();
         });
-        box.addView(goBtn, top(12));
+        box.addView(goBtn, top(16));
 
         LinearLayout sec = rowBox();
         sec.setGravity(Gravity.CENTER_VERTICAL);
-        sec.setPadding(0, dp(20), 0, dp(8));
+        sec.setPadding(0, dp(22), 0, dp(8));
         sec.addView(Ui.tv(this, "地脉节点", 15, Ui.TEXT, Ui.BOLD),
                 new LinearLayout.LayoutParams(0, WC, 1f));
         homeCount = Ui.tv(this, "0 个", 11, Ui.MUTED, Ui.MONO);
         sec.addView(homeCount);
         box.addView(sec);
-
         homeList = colBox();
         box.addView(homeList);
-
         sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
     }
@@ -621,11 +622,7 @@ public class MainActivity extends Activity {
         subtitle.setPadding(0, dp(4), 0, dp(0));
         box.addView(subtitle);
 
-        FrameLayout card = new FrameLayout(this);
-        card.setBackground(Ui.grad(this, Ui.SURF2, Ui.SURF, dp(22), Ui.LINE_STRONG, dp(1)));
-        card.addView(new Widgets.Glow(this, Ui.JADE), new FrameLayout.LayoutParams(MP, MP));
         LinearLayout body = colBox();
-        body.setPadding(dp(14), dp(14), dp(14), dp(14));
         LinearLayout head = rowBox();
         head.setGravity(Gravity.CENTER_VERTICAL);
         nodeTree = new WorldTree(this);
@@ -666,8 +663,7 @@ public class MainActivity extends Activity {
         metrics.addView(statDivider());
         metrics.addView(statColumn(nodeSrc, "来源"));
         body.addView(metrics);
-        card.addView(body, new FrameLayout.LayoutParams(MP, WC));
-        box.addView(card, top(14));
+        box.addView(body, top(18));
 
         LinearLayout acts = rowBox();
         acts.setPadding(0, dp(10), 0, 0);
@@ -714,6 +710,10 @@ public class MainActivity extends Activity {
         lanList = colBox();
         box.addView(lanList);
 
+        View dline = new View(this);
+        dline.setBackgroundColor(Ui.LINE);
+        box.addView(dline, top(18));
+
         LinearLayout danger = rowBox();
         danger.setGravity(Gravity.CENTER_VERTICAL);
         danger.setPadding(dp(14), dp(13), dp(14), dp(13));
@@ -727,7 +727,7 @@ public class MainActivity extends Activity {
         danger.addView(Ui.tv(this, "清掉会话，回到主页", 10.5f, Ui.DIM, Ui.SANS));
         danger.setOnClickListener(v -> disconnect());
         press(danger);
-        box.addView(danger, top(20));
+        box.addView(danger, top(14));
 
         sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
@@ -736,9 +736,7 @@ public class MainActivity extends Activity {
     private View actionTile(int icon, String label, final Runnable r, boolean primary) {
         LinearLayout t = colBox();
         t.setGravity(Gravity.CENTER);
-        t.setPadding(0, dp(13), 0, dp(11));
-        t.setBackground(Ui.round(this, primary ? 0x263BE0A0 : Ui.SURF, dp(16),
-                primary ? 0x663BE0A0 : Ui.LINE, dp(1)));
+        t.setPadding(0, dp(10), 0, dp(8));
         FrameLayout ic = new FrameLayout(this);
         ic.setBackground(Ui.circle(primary ? Ui.JADE_DIM : Ui.SURF2));
         IconView iv = new IconView(this, icon, primary ? Ui.JADE : Ui.MUTED);
@@ -799,9 +797,8 @@ public class MainActivity extends Activity {
     }
     private View detailCard(String text) {
         LinearLayout card = colBox();
-        card.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        TextView t = Ui.tv(this, text, 12.5f, Ui.MUTED, Ui.SANS);
+        card.setPadding(dp(2), dp(2), dp(2), dp(2));
+        TextView t = Ui.tv(this, text, 13, Ui.MUTED, Ui.SANS);
         t.setLineSpacing(dp(5), 1f);
         card.addView(t);
         return card;
@@ -818,11 +815,11 @@ public class MainActivity extends Activity {
         col.addView(pad, new LinearLayout.LayoutParams(MP, statusBarHeight()));
         LinearLayout bar = rowBox();
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(14), dp(10), dp(14), dp(12));
+        bar.setPadding(dp(14), dp(8), dp(14), dp(8));
         bar.addView(iconButton(IconView.BACK, this::closeSubPage), new LinearLayout.LayoutParams(dp(38), dp(38)));
         LinearLayout tt = colBox();
         tt.setPadding(dp(10), 0, 0, 0);
-        tt.addView(Ui.tv(this, title, 16, Ui.TEXT, Ui.BOLD));
+        tt.addView(Ui.tv(this, title, 14, Ui.TEXT, Ui.BOLD));
         TextView st = Ui.tv(this, sub, 10.5f, Ui.MUTED, Ui.MONO);
         st.setPadding(0, dp(2), 0, 0);
         tt.addView(st);
@@ -841,6 +838,7 @@ public class MainActivity extends Activity {
         subLayer.addView(col, new FrameLayout.LayoutParams(MP, MP));
         subLayer.bringToFront();
         subLayer.setVisibility(View.VISIBLE);
+        if (tabBar != null) tabBar.setVisibility(View.GONE);
         subLayer.setAlpha(0f);
         subLayer.setTranslationX(dp(30));
         subLayer.post(() -> {
@@ -859,6 +857,9 @@ public class MainActivity extends Activity {
                     v.removeAllViews();
                     v.setAlpha(1f);
                     v.setTranslationX(0f);
+                    boolean busy = (filesPage != null && filesPage.getVisibility() == View.VISIBLE)
+                            || (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE);
+                    if (tabBar != null && !busy) tabBar.setVisibility(View.VISIBLE);
                 }).start();
     }
     private void slideIn(View v) {
@@ -2523,9 +2524,9 @@ public class MainActivity extends Activity {
         if (filesPage != null && filesPage.getVisibility() == View.VISIBLE) {
             slideOut(filesPage, null);
         }
-        if (tabBar != null && tabBar.getVisibility() == View.GONE) {
-            tabBar.setVisibility(View.VISIBLE);
-        }
+        boolean busy = subVisible()
+                || (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE);
+        if (tabBar != null && !busy) tabBar.setVisibility(View.VISIBLE);
     }
 
     private boolean filesVisible() {
@@ -2551,7 +2552,7 @@ public class MainActivity extends Activity {
         fileSideLbl = Ui.tv(this, "左", 10, Ui.DIM, Ui.MONO);
         fileSideLbl.setPadding(dp(6), dp(3), dp(6), dp(3));
         bar.addView(fileSideLbl);
-        filePathTitle = Ui.tv(this, "文件站", 13, Ui.TEXT, Ui.MED);
+        filePathTitle = Ui.tv(this, "文件站", 14, Ui.TEXT, Ui.BOLD);
         filePathTitle.setSingleLine(true);
         filePathTitle.setEllipsize(TextUtils.TruncateAt.START);
         filePathTitle.setPadding(dp(8), 0, dp(8), 0);
@@ -2565,6 +2566,9 @@ public class MainActivity extends Activity {
         moreTv.setOnClickListener(v -> showFileMore());
         bar.addView(moreTv, new LinearLayout.LayoutParams(dp(38), dp(38)));
         col.addView(bar);
+        View fline = new View(this);
+        fline.setBackgroundColor(Ui.LINE);
+        col.addView(fline, new LinearLayout.LayoutParams(MP, dp(1)));
 
         web = new WebView(this);
         setupWeb();
@@ -2713,8 +2717,9 @@ public class MainActivity extends Activity {
     }
     private void hideDownloadsPage() {
         slideOut(downloadsPage, null);
-        boolean fileOn = filesPage != null && filesPage.getVisibility() == View.VISIBLE;
-        if (tabBar != null && !fileOn) tabBar.setVisibility(View.VISIBLE);
+        boolean busy = subVisible()
+                || (filesPage != null && filesPage.getVisibility() == View.VISIBLE);
+        if (tabBar != null && !busy) tabBar.setVisibility(View.VISIBLE);
     }
     private void buildDownloadsPage() {
         downloadsPage = new FrameLayout(this);
@@ -2729,11 +2734,14 @@ public class MainActivity extends Activity {
         bar.addView(iconButton(IconView.BACK, this::hideDownloadsPage),
                 new LinearLayout.LayoutParams(dp(38), dp(38)));
         TextView t = Ui.tv(this, "下载管理", 14, Ui.TEXT, Ui.BOLD);
-        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(10), 0, 0, 0);
         bar.addView(t, new LinearLayout.LayoutParams(0, WC, 1f));
         bar.addView(iconButton(IconView.REFRESH, this::renderDownloads),
                 new LinearLayout.LayoutParams(dp(38), dp(38)));
         col.addView(bar);
+        View dline2 = new View(this);
+        dline2.setBackgroundColor(Ui.LINE);
+        col.addView(dline2, new LinearLayout.LayoutParams(MP, dp(1)));
         ScrollView sc = new ScrollView(this);
         downloadsList = colBox();
         downloadsList.setPadding(dp(12), dp(6), dp(12), dp(24));
