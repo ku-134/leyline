@@ -184,6 +184,7 @@ public class MainActivity extends Activity {
     private TextView localCount, lanCount;
     private LinearLayout localList, lanList;
     private int uptimeBase = -1;
+    private int overlaySeq = 0;
     private long uptimeAt = 0;
     private TextView drawerStatus;
     private TextView drawerSub;
@@ -307,6 +308,15 @@ public class MainActivity extends Activity {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.HORIZONTAL);
         return l;
+    }
+
+    private View hDivider(int t) {
+        View v = new View(this);
+        v.setBackgroundColor(Ui.LINE);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MP, dp(1));
+        p.topMargin = dp(t);
+        v.setLayoutParams(p);
+        return v;
     }
 
     private LinearLayout.LayoutParams top(int t) {
@@ -539,9 +549,7 @@ public class MainActivity extends Activity {
         heroIp.setGravity(Gravity.CENTER);
         box.addView(heroIp, top(4));
 
-        View line = new View(this);
-        line.setBackgroundColor(Ui.LINE);
-        box.addView(line, top(18));
+        box.addView(hDivider(18));
 
         statA = statValue("0");
         statB = statValue("—");
@@ -649,9 +657,7 @@ public class MainActivity extends Activity {
         info.addView(nodeIpV, top(2));
         body.addView(head);
 
-        View topLine = new View(this);
-        topLine.setBackgroundColor(Ui.LINE);
-        body.addView(topLine, top(12));
+        body.addView(hDivider(12));
         LinearLayout metrics = rowBox();
         metrics.setPadding(0, dp(10), 0, 0);
         nodeLat = statValue("–");
@@ -710,9 +716,7 @@ public class MainActivity extends Activity {
         lanList = colBox();
         box.addView(lanList);
 
-        View dline = new View(this);
-        dline.setBackgroundColor(Ui.LINE);
-        box.addView(dline, top(18));
+        box.addView(hDivider(18));
 
         LinearLayout danger = rowBox();
         danger.setGravity(Gravity.CENTER_VERTICAL);
@@ -838,19 +842,18 @@ public class MainActivity extends Activity {
         subLayer.addView(col, new FrameLayout.LayoutParams(MP, MP));
         subLayer.bringToFront();
         subLayer.setVisibility(View.VISIBLE);
-        if (tabBar != null) tabBar.setVisibility(View.GONE);
+        hideTabBar();
         subLayer.setAlpha(0f);
         subLayer.setTranslationX(dp(30));
         subLayer.post(() -> {
-            subLayer.setTranslationX(subLayer.getWidth());
-            subLayer.animate().alpha(1f).translationX(0f).setDuration(250)
+            subLayer.animate().alpha(1f).translationX(0f).setDuration(240)
                     .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
         });
     }
     private void closeSubPage() {
         if (!subVisible()) return;
         final FrameLayout v = subLayer;
-        v.animate().alpha(0f).translationX(v.getWidth()).setDuration(210)
+        v.animate().alpha(0f).translationX(dp(26)).setDuration(190)
                 .setInterpolator(new android.view.animation.AccelerateInterpolator())
                 .withEndAction(() -> {
                     v.setVisibility(View.GONE);
@@ -859,7 +862,7 @@ public class MainActivity extends Activity {
                     v.setTranslationX(0f);
                     boolean busy = (filesPage != null && filesPage.getVisibility() == View.VISIBLE)
                             || (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE);
-                    if (tabBar != null && !busy) tabBar.setVisibility(View.VISIBLE);
+                    if (!busy) showTabBar();
                 }).start();
     }
     private void slideIn(View v) {
@@ -901,6 +904,29 @@ public class MainActivity extends Activity {
             ui.postDelayed(this, 8000);
         }
     };
+    private void hideTabBar() {
+        if (tabBar == null || tabBar.getVisibility() != View.VISIBLE) return;
+        tabBar.animate().cancel();
+        float dy = (tabBar.getHeight() > 0 ? tabBar.getHeight() : dp(96)) + dp(28);
+        tabBar.animate().translationY(dy).alpha(0f).setDuration(200)
+                .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                .withEndAction(() -> {
+                    tabBar.setVisibility(View.GONE);
+                    tabBar.setTranslationY(0f);
+                    tabBar.setAlpha(1f);
+                }).start();
+    }
+
+    private void showTabBar() {
+        if (tabBar == null || tabBar.getVisibility() == View.VISIBLE) return;
+        tabBar.animate().cancel();
+        tabBar.setVisibility(View.VISIBLE);
+        tabBar.setTranslationY(dp(96));
+        tabBar.setAlpha(0f);
+        tabBar.animate().translationY(0f).alpha(1f).setDuration(220)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+    }
+
     private void startLive() {
         ui.removeCallbacks(liveTick);
         ui.removeCallbacks(livePoll);
@@ -1843,8 +1869,10 @@ public class MainActivity extends Activity {
     private void hideOverlay() {
         if (overlayLayer == null || overlayLayer.getVisibility() != View.VISIBLE) return;
         final FrameLayout layer = overlayLayer;
+        final int seq = overlaySeq;
         layer.animate().cancel();
         layer.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+            if (seq != overlaySeq) return;
             layer.removeAllViews();
             layer.setVisibility(View.GONE);
             layer.setAlpha(1f);
@@ -1857,6 +1885,7 @@ public class MainActivity extends Activity {
         overlayLayer.removeAllViews();
         overlayLayer.setVisibility(View.VISIBLE);
         overlayLayer.animate().cancel();
+        final int seq = ++overlaySeq;
         overlayLayer.setAlpha(0f);
         overlayLayer.animate().alpha(1f).setDuration(180).start();
 
@@ -2509,7 +2538,7 @@ public class MainActivity extends Activity {
         if (filesPage == null) buildFilesPage();
         filesPage.bringToFront();
         slideIn(filesPage);
-        if (tabBar != null) tabBar.setVisibility(View.GONE);
+        hideTabBar();
         try {
             CookieManager cm = CookieManager.getInstance();
             cm.setAcceptCookie(true);
@@ -2526,7 +2555,7 @@ public class MainActivity extends Activity {
         }
         boolean busy = subVisible()
                 || (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE);
-        if (tabBar != null && !busy) tabBar.setVisibility(View.VISIBLE);
+        if (!busy) showTabBar();
     }
 
     private boolean filesVisible() {
@@ -2713,13 +2742,13 @@ public class MainActivity extends Activity {
         renderDownloads();
         downloadsPage.bringToFront();
         slideIn(downloadsPage);
-        if (tabBar != null) tabBar.setVisibility(View.GONE);
+        hideTabBar();
     }
     private void hideDownloadsPage() {
         slideOut(downloadsPage, null);
         boolean busy = subVisible()
                 || (filesPage != null && filesPage.getVisibility() == View.VISIBLE);
-        if (tabBar != null && !busy) tabBar.setVisibility(View.VISIBLE);
+        if (!busy) showTabBar();
     }
     private void buildDownloadsPage() {
         downloadsPage = new FrameLayout(this);
