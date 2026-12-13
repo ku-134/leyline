@@ -178,6 +178,10 @@ public class MainActivity extends Activity {
     private View mask;
     private boolean drawerOpen = false;
     private FrameLayout subLayer;
+    private WorldTree nodeTree;
+    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc;
+    private TextView localCount, lanCount;
+    private LinearLayout localList, lanList;
     private int uptimeBase = -1;
     private long uptimeAt = 0;
     private TextView drawerStatus;
@@ -406,10 +410,12 @@ public class MainActivity extends Activity {
 
         subLayer = new FrameLayout(this);
         subLayer.setBackgroundColor(Ui.BG);
+        subLayer.setElevation(dp(30));
         subLayer.setVisibility(View.GONE);
         root.addView(subLayer, new FrameLayout.LayoutParams(MP, MP));
 
         overlayLayer = new FrameLayout(this);
+        overlayLayer.setElevation(dp(40));
         overlayLayer.setBackgroundColor(0x99000000);
         overlayLayer.setVisibility(View.GONE);
         overlayLayer.setOnClickListener(v -> hideOverlay());
@@ -598,90 +604,153 @@ public class MainActivity extends Activity {
         sc.setFillViewport(true);
         sc.setBackgroundColor(Ui.BG);
         LinearLayout box = colBox();
-        box.setPadding(dp(18), dp(10), dp(18), dp(110));
-        LinearLayout actions = colBox();
-        actions.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
-        actions.setPadding(dp(2), dp(4), dp(2), dp(4));
-        TextView[] serverSub2 = new TextView[1];
-        actions.addView(drawerItemEx(IconView.SCAN, "本机节点", "点一下让手机自己当节点",
-                this::toggleServer, ServerService.isRunning(), serverSub2));
-        drawerServerSub = serverSub2[0];
-        actions.addView(drawerItem(IconView.REFRESH, "扫描局域网", "找找同网段里的其他地脉", this::discover, false));
-        actions.addView(drawerItem(IconView.PLUS, "手动地址", "对方没被扫到的时候", this::showManualOverlay, false));
-        actions.addView(drawerItem(IconView.LINK, "进入文件站", "打开这台节点的页面", this::showFiles, false));
-        actions.addView(drawerItem(IconView.X, "断开连接", "清掉会话，回到主页", this::disconnect, false));
-        box.addView(actions);
+        box.setPadding(dp(18), dp(14), dp(18), dp(110));
 
-        LinearLayout banner = rowBox();
-        banner.setGravity(Gravity.CENTER_VERTICAL);
-        banner.setPadding(dp(13), dp(11), dp(13), dp(11));
-        banner.setBackground(Ui.grad(this, 0x1A3BE0A0, Ui.SURF, dp(15), Ui.LINE_STRONG, dp(1)));
+        LinearLayout titleRow = rowBox();
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.addView(Ui.tv(this, "节点", 22, Ui.TEXT, Ui.BOLD));
+        TextView tag = Ui.tv(this, "NODES", 9.5f, Ui.JADE, Ui.MONO);
+        tag.setPadding(dp(8), dp(3), dp(8), dp(3));
+        tag.setBackground(Ui.round(this, Ui.JADE_DIM, dp(7), Ui.LINE_STRONG, dp(1)));
+        LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(WC, WC);
+        tagLp.leftMargin = dp(9);
+        titleRow.addView(tag, tagLp);
+        box.addView(titleRow);
+        TextView subtitle = Ui.tv(this, "本机与局域网里的地脉", 11, Ui.MUTED, Ui.SANS);
+        subtitle.setPadding(0, dp(4), 0, dp(0));
+        box.addView(subtitle);
 
-        FrameLayout scanIc = new FrameLayout(this);
-        scanIc.setBackground(Ui.circle(Ui.JADE_DIM));
-        IconView si = new IconView(this, IconView.SCAN, Ui.JADE);
-        FrameLayout.LayoutParams sip = new FrameLayout.LayoutParams(dp(17), dp(17));
-        sip.gravity = Gravity.CENTER;
-        scanIc.addView(si, sip);
-        banner.addView(scanIc, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(Ui.grad(this, Ui.SURF2, Ui.SURF, dp(22), Ui.LINE_STRONG, dp(1)));
+        card.addView(new Widgets.Glow(this, Ui.JADE), new FrameLayout.LayoutParams(MP, MP));
+        LinearLayout body = colBox();
+        body.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout head = rowBox();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        nodeTree = new WorldTree(this);
+        head.addView(nodeTree, new LinearLayout.LayoutParams(dp(72), dp(72)));
+        LinearLayout info = colBox();
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, WC, 1f);
+        ilp.leftMargin = dp(10);
+        head.addView(info, ilp);
+        LinearLayout pillRow = rowBox();
+        pillRow.setGravity(Gravity.CENTER_VERTICAL);
+        View dot = new View(this);
+        dot.setBackground(Ui.circle(Ui.DIM));
+        pillRow.addView(dot, new LinearLayout.LayoutParams(dp(7), dp(7)));
+        nodePill = Ui.tv(this, "未连接", 11, Ui.MUTED, Ui.MED);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(WC, WC);
+        plp.leftMargin = dp(6);
+        pillRow.addView(nodePill, plp);
+        info.addView(pillRow);
+        nodeNameV = Ui.tv(this, "无主节点", 17, Ui.TEXT, Ui.BOLD);
+        nodeNameV.setSingleLine(true);
+        nodeNameV.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(nodeNameV, top(4));
+        nodeIpV = Ui.tv(this, "等待地脉应答", 11.5f, Ui.MUTED, Ui.MONO);
+        info.addView(nodeIpV, top(2));
+        body.addView(head);
 
-        LinearLayout bCol = colBox();
-        scanTitle = Ui.tv(this, "待机中", 13.5f, Ui.TEXT, Ui.BOLD);
-        scanSub = Ui.tv(this, "点一下扫描局域网", 11, Ui.MUTED, Ui.SANS);
-        bCol.addView(scanTitle);
-        bCol.addView(scanSub, top(2));
-        LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(0, WC, 1f);
-        bclp.leftMargin = dp(12);
-        banner.addView(bCol, bclp);
-        box.addView(banner);
+        View topLine = new View(this);
+        topLine.setBackgroundColor(Ui.LINE);
+        body.addView(topLine, top(12));
+        LinearLayout metrics = rowBox();
+        metrics.setPadding(0, dp(10), 0, 0);
+        nodeLat = statValue("–");
+        nodeSec = statValue("–");
+        nodeSrc = statValue("–");
+        metrics.addView(statColumn(nodeLat, "延迟"));
+        metrics.addView(statDivider());
+        metrics.addView(statColumn(nodeSec, "通道"));
+        metrics.addView(statDivider());
+        metrics.addView(statColumn(nodeSrc, "来源"));
+        body.addView(metrics);
+        card.addView(body, new FrameLayout.LayoutParams(MP, WC));
+        box.addView(card, top(14));
 
-        LinearLayout stage = rowBox();
-        stage.setGravity(Gravity.CENTER_VERTICAL);
-        stage.setPadding(dp(10), dp(8), dp(14), dp(8));
-        stage.setBackground(Ui.grad(this, 0x143BE0A0, Ui.SURF, dp(18), Ui.LINE_STRONG, dp(1)));
-        stageTree = new WorldTree(this);
-        stage.addView(stageTree, new LinearLayout.LayoutParams(dp(76), dp(76)));
-        LinearLayout sCol = colBox();
-        sCol.addView(Ui.tv(this, "地脉链路", 13.5f, Ui.TEXT, Ui.BOLD));
-        stageTitle = Ui.tv(this, "尚未接入", 12, Ui.MUTED, Ui.SANS);
-        stageSub = Ui.tv(this, "扫描到节点后点一下就能接上", 11, Ui.DIM, Ui.SANS);
-        sCol.addView(stageTitle, top(2));
-        sCol.addView(stageSub, top(2));
-        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(0, WC, 1f);
-        sclp.leftMargin = dp(6);
-        stage.addView(sCol, sclp);
-        box.addView(stage, top(12));
-
-        LinearLayout sec = rowBox();
-        sec.setGravity(Gravity.CENTER_VERTICAL);
-        sec.setPadding(0, dp(18), 0, dp(8));
-        sec.addView(Ui.tv(this, "全部节点", 15, Ui.TEXT, Ui.BOLD),
+        LinearLayout acts = rowBox();
+        acts.setPadding(0, dp(10), 0, 0);
+        acts.addView(actionTile(IconView.SCAN, "扫描局域网", this::discover, true),
                 new LinearLayout.LayoutParams(0, WC, 1f));
-        nodesCount = Ui.tv(this, "0 个", 11, Ui.MUTED, Ui.MONO);
-        sec.addView(nodesCount);
-        box.addView(sec);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, WC, 1f);
+        alp.leftMargin = dp(8);
+        acts.addView(actionTile(IconView.PLUS, "手动地址", this::showManualOverlay, false), alp);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, WC, 1f);
+        blp.leftMargin = dp(8);
+        acts.addView(actionTile(IconView.LINK, "文件站", this::showFiles, false), blp);
+        box.addView(acts);
 
-        nodesList = colBox();
-        box.addView(nodesList);
+        scanTitle = Ui.tv(this, "待机中", 11.5f, Ui.MUTED, Ui.MED);
+        scanSub = Ui.tv(this, "点上面的扫描按钮", 10.5f, Ui.DIM, Ui.SANS);
+        LinearLayout scanRow = rowBox();
+        scanRow.setGravity(Gravity.CENTER_VERTICAL);
+        scanRow.setPadding(dp(4), dp(10), dp(4), 0);
+        scanRow.addView(scanTitle);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WC, WC);
+        slp.leftMargin = dp(8);
+        scanRow.addView(scanSub, slp);
+        box.addView(scanRow);
 
-        LinearLayout manual = rowBox();
-        manual.setGravity(Gravity.CENTER_VERTICAL);
-        manual.setPadding(dp(14), dp(12), dp(14), dp(12));
-        manual.setBackground(Ui.round(this, Ui.SURF, dp(15), Ui.LINE, dp(1)));
-        manual.addView(iconSquare(IconView.PLUS, 34, Ui.JADE));
-        LinearLayout mCol = colBox();
-        mCol.addView(Ui.tv(this, "手动添加地址", 12.5f, Ui.TEXT, Ui.MED));
-        mCol.addView(Ui.tv(this, "对方没被扫到时用", 10.5f, Ui.MUTED, Ui.SANS));
-        LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(0, WC, 1f);
-        mclp.leftMargin = dp(11);
-        manual.addView(mCol, mclp);
-        manual.addView(new IconView(this, IconView.CHEV, Ui.DIM),
-                new LinearLayout.LayoutParams(dp(15), dp(15)));
-        manual.setOnClickListener(v -> showManualOverlay());
-        box.addView(manual, top(12));
+        LinearLayout sec1 = rowBox();
+        sec1.setGravity(Gravity.CENTER_VERTICAL);
+        sec1.setPadding(0, dp(18), 0, dp(8));
+        sec1.addView(Ui.tv(this, "本机节点", 13.5f, Ui.TEXT, Ui.BOLD),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        localCount = Ui.tv(this, "0", 11, Ui.MUTED, Ui.MONO);
+        sec1.addView(localCount);
+        box.addView(sec1);
+        localList = colBox();
+        box.addView(localList);
+
+        LinearLayout sec2 = rowBox();
+        sec2.setGravity(Gravity.CENTER_VERTICAL);
+        sec2.setPadding(0, dp(18), 0, dp(8));
+        sec2.addView(Ui.tv(this, "局域网节点", 13.5f, Ui.TEXT, Ui.BOLD),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        lanCount = Ui.tv(this, "0", 11, Ui.MUTED, Ui.MONO);
+        sec2.addView(lanCount);
+        box.addView(sec2);
+        lanList = colBox();
+        box.addView(lanList);
+
+        LinearLayout danger = rowBox();
+        danger.setGravity(Gravity.CENTER_VERTICAL);
+        danger.setPadding(dp(14), dp(13), dp(14), dp(13));
+        danger.setBackground(Ui.round(this, 0x14FF6B6B, dp(15), 0x44FF6B6B, dp(1)));
+        danger.addView(new IconView(this, IconView.X, Ui.DANGER),
+                new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView dt = Ui.tv(this, "断开连接", 13, Ui.DANGER, Ui.MED);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, WC, 1f);
+        dlp.leftMargin = dp(10);
+        danger.addView(dt, dlp);
+        danger.addView(Ui.tv(this, "清掉会话，回到主页", 10.5f, Ui.DIM, Ui.SANS));
+        danger.setOnClickListener(v -> disconnect());
+        press(danger);
+        box.addView(danger, top(20));
 
         sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
+    }
+
+    private View actionTile(int icon, String label, final Runnable r, boolean primary) {
+        LinearLayout t = colBox();
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, dp(13), 0, dp(11));
+        t.setBackground(Ui.round(this, primary ? 0x263BE0A0 : Ui.SURF, dp(16),
+                primary ? 0x663BE0A0 : Ui.LINE, dp(1)));
+        FrameLayout ic = new FrameLayout(this);
+        ic.setBackground(Ui.circle(primary ? Ui.JADE_DIM : Ui.SURF2));
+        IconView iv = new IconView(this, icon, primary ? Ui.JADE : Ui.MUTED);
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        ilp.gravity = Gravity.CENTER;
+        ic.addView(iv, ilp);
+        t.addView(ic, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        TextView lb = Ui.tv(this, label, 11.5f, primary ? Ui.JADE : Ui.MUTED, Ui.MED);
+        lb.setPadding(0, dp(7), 0, 0);
+        t.addView(lb);
+        t.setOnClickListener(v -> r.run());
+        press(t);
+        return t;
     }
 
     private View buildLog() {
@@ -769,6 +838,7 @@ public class MainActivity extends Activity {
         sc.addView(centeredWrap(wrap), new FrameLayout.LayoutParams(MP, WC));
         col.addView(sc, new LinearLayout.LayoutParams(MP, 0, 1f));
         subLayer.addView(col, new FrameLayout.LayoutParams(MP, MP));
+        subLayer.bringToFront();
         subLayer.setVisibility(View.VISIBLE);
         subLayer.setAlpha(0f);
         subLayer.setTranslationX(dp(30));
@@ -1451,6 +1521,33 @@ public class MainActivity extends Activity {
             stageTitle.setTextColor(Ui.MUTED);
             stageSub.setText("扫描到节点后点一下就能接上");
         }
+        updateNodeHero();
+    }
+
+    private void updateNodeHero() {
+        if (nodePill == null) return;
+        if (!base.isEmpty()) {
+            boolean ready = connState == ST_CONNECTED;
+            nodePill.setText(ready ? "已连接" : "连接中…");
+            nodePill.setTextColor(ready ? Ui.JADE : Ui.GOLD);
+            nodeNameV.setText(isLocal(hostOf(base)) ? "本机地脉" : hostOf(base));
+            nodeIpV.setText(base.replace("http://", "").replace("https://", ""));
+            Node cur = null;
+            for (Node n : nodes) if (n.url.equals(base)) { cur = n; break; }
+            nodeLat.setText(cur != null && cur.latency >= 0 ? cur.latency + "ms" : "–");
+            nodeSec.setText(ready ? "已加密" : "握手…");
+            nodeSrc.setText(isLocal(hostOf(base)) ? "本机" : "局域网");
+            if (nodeTree != null) nodeTree.setState(ready ? 1 : 2);
+        } else {
+            nodePill.setText(scanning ? "扫描中" : "未连接");
+            nodePill.setTextColor(scanning ? Ui.GOLD : Ui.MUTED);
+            nodeNameV.setText("无主节点");
+            nodeIpV.setText(scanning ? "正在扫描局域网…" : "等待地脉应答");
+            nodeLat.setText("–");
+            nodeSec.setText("–");
+            nodeSrc.setText("–");
+            if (nodeTree != null) nodeTree.setState(0);
+        }
     }
 
     // ---------------- 节点渲染 ----------------
@@ -1460,15 +1557,27 @@ public class MainActivity extends Activity {
         homeList.removeAllViews();
         nodesList.removeAllViews();
 
+        if (localList != null) localList.removeAllViews();
+        if (lanList != null) lanList.removeAllViews();
+        int ln = 0, wn = 0;
         if (nodes.isEmpty()) {
             homeList.addView(emptyHint());
-            nodesList.addView(emptyHint());
+            if (localList != null) localList.addView(emptyHint());
         } else {
             for (Node n : nodes) {
                 homeList.addView(nodeCard(n), top(8));
-                nodesList.addView(nodeCard(n), top(8));
+                if (n.local) {
+                    if (localList != null) localList.addView(nodeCard(n), top(8));
+                    ln++;
+                } else {
+                    if (lanList != null) lanList.addView(nodeCard(n), top(8));
+                    wn++;
+                }
             }
         }
+        if (localCount != null) localCount.setText(String.valueOf(ln));
+        if (lanCount != null) lanCount.setText(String.valueOf(wn));
+        updateNodeHero();
         updateHome();
     }
 
@@ -2315,6 +2424,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (filesPage == null) buildFilesPage();
+        filesPage.bringToFront();
         slideIn(filesPage);
         if (tabBar != null) tabBar.setVisibility(View.GONE);
         try {
@@ -2515,6 +2625,7 @@ public class MainActivity extends Activity {
     private void showDownloadsPage() {
         if (downloadsPage == null) buildDownloadsPage();
         renderDownloads();
+        downloadsPage.bringToFront();
         slideIn(downloadsPage);
         if (tabBar != null) tabBar.setVisibility(View.GONE);
     }
@@ -2525,6 +2636,7 @@ public class MainActivity extends Activity {
     }
     private void buildDownloadsPage() {
         downloadsPage = new FrameLayout(this);
+        downloadsPage.setElevation(dp(30));
         downloadsPage.setBackgroundColor(Ui.BG);
         LinearLayout col = colBox();
         View pad = new View(this);
