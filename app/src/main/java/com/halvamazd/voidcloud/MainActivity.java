@@ -1689,7 +1689,16 @@ public class MainActivity extends Activity {
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
         col.addView(name);
+        StringBuilder svcs = new StringBuilder();
+        for (Node n : g) {
+            String tag = "python".equals(n.engine) ? "Python" : ("java".equals(n.engine) ? "APP" : "未知");
+            if (svcs.indexOf(tag) < 0) {
+                if (svcs.length() > 0) svcs.append(" + ");
+                svcs.append(tag);
+            }
+        }
         String meta = g.size() + " 个通道";
+        if (svcs.length() > 0) meta += " · " + svcs;
         if (active) meta += " · 已连接";
         else if (best >= 0) meta += " · " + best + "ms";
         else meta += " · 待探测";
@@ -2353,15 +2362,14 @@ public class MainActivity extends Activity {
             boolean can = sd.listFiles() != null;
             log(can ? 1 : 3, can ? "存储可读 · " + sd.getAbsolutePath()
                     : "存储不可读，所有文件访问权限可能没生效");
-            Node n = null;
-            for (Node x : nodes) {
-                if (dev.equals(x.device)) {
-                    n = x;
-                    break;
-                }
-            }
+            Node n = findNode(url);
             if (n == null) {
-                n = findNode(url);
+                for (Node x : nodes) {
+                    if (x.local && x.port == p && !x.url.equals(url)) {
+                        n = x;
+                        break;
+                    }
+                }
             }
             if (n == null) {
                 n = new Node(url);
@@ -2515,14 +2523,6 @@ public class MainActivity extends Activity {
                 final String en = jsonField(r, "engine");
                 ui.post(() -> {
                     Node n = findNode(u);
-                    if (n == null && dev != null && !dev.isEmpty()) {
-                        for (Node x : nodes) {
-                            if (dev.equals(x.device)) {
-                                n = x;
-                                break;
-                            }
-                        }
-                    }
                     boolean added = false;
                     if (n == null) {
                         Node twin = null;
