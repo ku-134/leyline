@@ -97,6 +97,7 @@ public class MainActivity extends Activity {
         boolean local;
         int latency = -1;
         String device = "";
+        String name = "";
 
         Node(String u) {
             url = u;
@@ -1530,7 +1531,9 @@ public class MainActivity extends Activity {
             boolean ready = connState == ST_CONNECTED;
             nodePill.setText(ready ? "已连接" : "连接中…");
             nodePill.setTextColor(ready ? Ui.JADE : Ui.GOLD);
-            nodeNameV.setText(isLocal(hostOf(base)) ? "本机地脉" : hostOf(base));
+            String hn = null;
+            for (Node n : nodes) { if (n.url.equals(base) && n.name != null && !n.name.isEmpty()) { hn = n.name; break; } }
+            nodeNameV.setText(hn != null ? hn : (isLocal(hostOf(base)) ? "本机地脉" : hostOf(base)));
             nodeIpV.setText(base.replace("http://", "").replace("https://", ""));
             Node cur = null;
             for (Node n : nodes) if (n.url.equals(base)) { cur = n; break; }
@@ -1555,7 +1558,6 @@ public class MainActivity extends Activity {
     private void renderNodes() {
         if (homeList == null) return;
         homeList.removeAllViews();
-        nodesList.removeAllViews();
 
         if (localList != null) localList.removeAllViews();
         if (lanList != null) lanList.removeAllViews();
@@ -1564,21 +1566,92 @@ public class MainActivity extends Activity {
             homeList.addView(emptyHint());
             if (localList != null) localList.addView(emptyHint());
         } else {
+            java.util.LinkedHashMap<String, java.util.List<Node>> groups = new java.util.LinkedHashMap<>();
             for (Node n : nodes) {
-                homeList.addView(nodeCard(n), top(8));
-                if (n.local) {
-                    if (localList != null) localList.addView(nodeCard(n), top(8));
-                    ln++;
-                } else {
-                    if (lanList != null) lanList.addView(nodeCard(n), top(8));
-                    wn++;
-                }
+                String key = (n.device == null || n.device.isEmpty()) ? "u:" + n.url : n.device;
+                java.util.List<Node> g = groups.get(key);
+                if (g == null) { g = new java.util.ArrayList<>(); groups.put(key, g); }
+                g.add(n);
+            }
+            for (java.util.Map.Entry<String, java.util.List<Node>> e : groups.entrySet()) {
+                java.util.List<Node> g = e.getValue();
+                boolean local = false;
+                for (Node n : g) { if (n.local) { local = true; break; } }
+                homeList.addView(groupCard(g), top(8));
+                if (local) { if (localList != null) localList.addView(groupCard(g), top(8)); ln++; }
+                else { if (lanList != null) lanList.addView(groupCard(g), top(8)); wn++; }
             }
         }
         if (localCount != null) localCount.setText(String.valueOf(ln));
         if (lanCount != null) lanCount.setText(String.valueOf(wn));
         updateNodeHero();
         updateHome();
+    }
+
+    private View groupCard(final java.util.List<Node> g) {
+        Node first = g.get(0);
+        boolean active = false;
+        int best = -1;
+        for (Node n : g) {
+            if (n.url.equals(base)) active = true;
+            if (n.latency >= 0 && (best < 0 || n.latency < best)) best = n.latency;
+        }
+        LinearLayout card = rowBox();
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(13), dp(11), dp(13), dp(11));
+        card.setBackground(Ui.round(this, active ? 0xFF12251D : Ui.SURF, dp(15),
+                active ? 0x663BE0A0 : Ui.LINE, dp(1)));
+        card.addView(iconSquare(IconView.NODE, 36, Ui.JADE));
+        LinearLayout col = colBox();
+        String nm = (first.name == null || first.name.isEmpty()) ? first.host : first.name;
+        TextView name = Ui.tv(this, nm, 14.5f, Ui.TEXT, Ui.BOLD);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(name);
+        String meta = g.size() + " 个通道";
+        if (active) meta += " · 已连接";
+        else if (best >= 0) meta += " · " + best + "ms";
+        else meta += " · 待探测";
+        TextView sub = Ui.tv(this, meta, 11, active ? Ui.JADE : Ui.MUTED, Ui.MONO);
+        sub.setPadding(0, dp(2), 0, 0);
+        col.addView(sub);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WC, 1f);
+        clp.leftMargin = dp(11);
+        card.addView(col, clp);
+        card.addView(new IconView(this, IconView.CHEV, Ui.DIM),
+                new LinearLayout.LayoutParams(dp(15), dp(15)));
+        card.setOnClickListener(v -> showChannels(nm, g));
+        press(card);
+        return card;
+    }
+
+    private void showChannels(String title, final java.util.List<Node> g) {
+        LinearLayout panel = openOverlay(title);
+        if (panel == null) return;
+        TextView tip = Ui.tv(this, "同一台设备的多个入口，选一个接入", 10.5f, Ui.DIM, Ui.SANS);
+        panel.addView(tip);
+        for (final Node n : g) {
+            LinearLayout row = rowBox();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(11), dp(11), dp(11), dp(11));
+            boolean active = n.url.equals(base);
+            row.setBackground(Ui.round(this, active ? 0xFF12251D : Ui.SURF, dp(13),
+                    active ? 0x663BE0A0 : Ui.LINE, dp(1)));
+            row.addView(iconSquare(n.local ? IconView.HOME : IconView.NODE, 30, Ui.JADE));
+            LinearLayout c = colBox();
+            c.setPadding(dp(10), 0, 0, 0);
+            c.addView(Ui.tv(this, n.host + ":" + n.port, 12.5f, Ui.TEXT, Ui.MED));
+            String meta = n.local ? "本机 · 直连" : "局域网";
+            meta += n.latency >= 0 ? " · " + n.latency + "ms" : " · 待探测";
+            c.addView(Ui.tv(this, meta, 10.5f, active ? Ui.JADE : Ui.MUTED, Ui.MONO));
+            row.addView(c, new LinearLayout.LayoutParams(0, WC, 1f));
+            if (active) row.addView(Ui.tv(this, "当前", 10.5f, Ui.JADE, Ui.MED));
+            row.setOnClickListener(v -> { hideOverlay(); openNode(n); });
+            press(row);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(MP, WC);
+            rlp.topMargin = dp(8);
+            panel.addView(row, rlp);
+        }
     }
 
     private int signalOf(Node n) {
@@ -1767,10 +1840,14 @@ public class MainActivity extends Activity {
     // ---------------- 弹层 ----------------
 
     private void hideOverlay() {
-        if (overlayLayer != null) {
-            overlayLayer.removeAllViews();
-            overlayLayer.setVisibility(View.GONE);
-        }
+        if (overlayLayer == null || overlayLayer.getVisibility() != View.VISIBLE) return;
+        final FrameLayout layer = overlayLayer;
+        layer.animate().cancel();
+        layer.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+            layer.removeAllViews();
+            layer.setVisibility(View.GONE);
+            layer.setAlpha(1f);
+        }).start();
     }
 
     private LinearLayout openOverlay(String title) {
@@ -1778,6 +1855,9 @@ public class MainActivity extends Activity {
         overlayLayer.bringToFront();
         overlayLayer.removeAllViews();
         overlayLayer.setVisibility(View.VISIBLE);
+        overlayLayer.animate().cancel();
+        overlayLayer.setAlpha(0f);
+        overlayLayer.animate().alpha(1f).setDuration(180).start();
 
         FrameLayout wrap = new FrameLayout(this);
         wrap.setPadding(dp(20), dp(20), dp(20), dp(20));
@@ -2327,6 +2407,7 @@ public class MainActivity extends Activity {
             if (r != null && "voidcloud".equals(jsonField(r, "app"))) {
                 final int ms = (int) (System.currentTimeMillis() - t0);
                 final String dev = jsonField(r, "device");
+                final String nm = jsonField(r, "name");
                 ui.post(() -> {
                     Node n = findNode(u);
                     if (n == null && dev != null && !dev.isEmpty()) {
@@ -2366,6 +2447,7 @@ public class MainActivity extends Activity {
                     }
                     if (n != null) {
                         if (dev != null && !dev.isEmpty()) n.device = dev;
+                        if (nm != null && !nm.isEmpty()) n.name = nm;
                         n.latency = ms;
                         n.local = isLocal(n.host);
                     }
@@ -2919,7 +3001,8 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (Node n : nodes) {
             sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\t')
-                    .append(n.device == null ? "" : n.device).append('\n');
+                    .append(n.device == null ? "" : n.device).append('\t')
+                    .append(n.name == null ? "" : n.name).append('\n');
         }
         prefs().edit().putString("node_list", sb.toString()).apply();
     }
@@ -2936,6 +3019,7 @@ public class MainActivity extends Activity {
             Node n = new Node(u);
             n.local = p.length > 1 ? "1".equals(p[1]) : isLocal(n.host);
             n.device = p.length > 2 ? p[2] : "";
+            n.name = p.length > 3 ? p[3] : "";
             if (n.local) {
                 boolean twin = false;
                 for (Node x : nodes) {
