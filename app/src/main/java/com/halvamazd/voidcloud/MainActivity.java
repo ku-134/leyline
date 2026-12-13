@@ -20,6 +20,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
@@ -176,6 +177,9 @@ public class MainActivity extends Activity {
     private View panel;
     private View mask;
     private boolean drawerOpen = false;
+    private FrameLayout subLayer;
+    private int uptimeBase = -1;
+    private long uptimeAt = 0;
     private TextView drawerStatus;
     private TextView drawerSub;
     private TextView drawerServerSub;
@@ -378,7 +382,8 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(Ui.BG);
 
         LinearLayout col = colBox();
-        col.addView(buildHeader(), new LinearLayout.LayoutParams(MP, WC));
+        View topPad = new View(this);
+        col.addView(topPad, new LinearLayout.LayoutParams(MP, statusBarHeight()));
         FrameLayout contentHost = new FrameLayout(this);
 
         pages[0] = buildHome();
@@ -399,18 +404,10 @@ public class MainActivity extends Activity {
         tlp.bottomMargin = dp(16);
         root.addView(tabBar, tlp);
 
-        mask = new View(this);
-        mask.setBackgroundColor(0x99000000);
-        mask.setVisibility(View.GONE);
-        mask.setOnClickListener(v -> closeDrawer());
-        root.addView(mask, new FrameLayout.LayoutParams(MP, MP));
-
-        panel = buildDrawer();
-        int pw = (int) (getResources().getDisplayMetrics().widthPixels * 0.80f);
-        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(pw, MP);
-        plp.gravity = Gravity.START;
-        panel.setVisibility(View.GONE);
-        root.addView(panel, plp);
+        subLayer = new FrameLayout(this);
+        subLayer.setBackgroundColor(Ui.BG);
+        subLayer.setVisibility(View.GONE);
+        root.addView(subLayer, new FrameLayout.LayoutParams(MP, MP));
 
         overlayLayer = new FrameLayout(this);
         overlayLayer.setBackgroundColor(0x99000000);
@@ -602,6 +599,18 @@ public class MainActivity extends Activity {
         sc.setBackgroundColor(Ui.BG);
         LinearLayout box = colBox();
         box.setPadding(dp(18), dp(10), dp(18), dp(110));
+        LinearLayout actions = colBox();
+        actions.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
+        actions.setPadding(dp(2), dp(4), dp(2), dp(4));
+        TextView[] serverSub2 = new TextView[1];
+        actions.addView(drawerItemEx(IconView.SCAN, "本机节点", "点一下让手机自己当节点",
+                this::toggleServer, ServerService.isRunning(), serverSub2));
+        drawerServerSub = serverSub2[0];
+        actions.addView(drawerItem(IconView.REFRESH, "扫描局域网", "找找同网段里的其他地脉", this::discover, false));
+        actions.addView(drawerItem(IconView.PLUS, "手动地址", "对方没被扫到的时候", this::showManualOverlay, false));
+        actions.addView(drawerItem(IconView.LINK, "进入文件站", "打开这台节点的页面", this::showFiles, false));
+        actions.addView(drawerItem(IconView.X, "断开连接", "清掉会话，回到主页", this::disconnect, false));
+        box.addView(actions);
 
         LinearLayout banner = rowBox();
         banner.setGravity(Gravity.CENTER_VERTICAL);
@@ -618,7 +627,7 @@ public class MainActivity extends Activity {
 
         LinearLayout bCol = colBox();
         scanTitle = Ui.tv(this, "待机中", 13.5f, Ui.TEXT, Ui.BOLD);
-        scanSub = Ui.tv(this, "点右上角开始扫描", 11, Ui.MUTED, Ui.SANS);
+        scanSub = Ui.tv(this, "点一下扫描局域网", 11, Ui.MUTED, Ui.SANS);
         bCol.addView(scanTitle);
         bCol.addView(scanSub, top(2));
         LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(0, WC, 1f);
@@ -709,6 +718,127 @@ public class MainActivity extends Activity {
         return centeredFull(page);
     }
 
+    private String knownNodesText() {
+        if (nodes.isEmpty()) return "还没发现节点。\n\n去「节点」页点一下扫描局域网。";
+        StringBuilder sb = new StringBuilder();
+        for (Node n : nodes) {
+            sb.append(n.host).append(":").append(n.port);
+            sb.append("\n");
+        }
+        return sb.toString().trim();
+    }
+    private View detailCard(String text) {
+        LinearLayout card = colBox();
+        card.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        TextView t = Ui.tv(this, text, 12.5f, Ui.MUTED, Ui.SANS);
+        t.setLineSpacing(dp(5), 1f);
+        card.addView(t);
+        return card;
+    }
+    private boolean subVisible() {
+        return subLayer != null && subLayer.getVisibility() == View.VISIBLE;
+    }
+    private void openSubPage(String title, String sub, View body) {
+        if (subLayer == null) return;
+        subLayer.removeAllViews();
+        LinearLayout col = colBox();
+        col.setBackgroundColor(Ui.BG);
+        View pad = new View(this);
+        col.addView(pad, new LinearLayout.LayoutParams(MP, statusBarHeight()));
+        LinearLayout bar = rowBox();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(14), dp(10), dp(14), dp(12));
+        bar.addView(iconButton(IconView.BACK, this::closeSubPage), new LinearLayout.LayoutParams(dp(38), dp(38)));
+        LinearLayout tt = colBox();
+        tt.setPadding(dp(10), 0, 0, 0);
+        tt.addView(Ui.tv(this, title, 16, Ui.TEXT, Ui.BOLD));
+        TextView st = Ui.tv(this, sub, 10.5f, Ui.MUTED, Ui.MONO);
+        st.setPadding(0, dp(2), 0, 0);
+        tt.addView(st);
+        bar.addView(tt, new LinearLayout.LayoutParams(0, WC, 1f));
+        col.addView(bar);
+        View line = new View(this);
+        line.setBackgroundColor(Ui.LINE);
+        col.addView(line, new LinearLayout.LayoutParams(MP, dp(1)));
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        LinearLayout wrap = colBox();
+        wrap.setPadding(dp(16), dp(16), dp(16), dp(30));
+        wrap.addView(body, new LinearLayout.LayoutParams(MP, WC));
+        sc.addView(centeredWrap(wrap), new FrameLayout.LayoutParams(MP, WC));
+        col.addView(sc, new LinearLayout.LayoutParams(MP, 0, 1f));
+        subLayer.addView(col, new FrameLayout.LayoutParams(MP, MP));
+        subLayer.setVisibility(View.VISIBLE);
+        subLayer.setAlpha(0f);
+        subLayer.setTranslationX(dp(30));
+        subLayer.post(() -> {
+            subLayer.setTranslationX(subLayer.getWidth());
+            subLayer.animate().alpha(1f).translationX(0f).setDuration(250)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+        });
+    }
+    private void closeSubPage() {
+        if (!subVisible()) return;
+        final FrameLayout v = subLayer;
+        v.animate().alpha(0f).translationX(v.getWidth()).setDuration(210)
+                .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                .withEndAction(() -> {
+                    v.setVisibility(View.GONE);
+                    v.removeAllViews();
+                    v.setAlpha(1f);
+                    v.setTranslationX(0f);
+                }).start();
+    }
+    private void slideIn(View v) {
+        if (v == null) return;
+        v.setVisibility(View.VISIBLE);
+        v.setAlpha(0f);
+        v.setTranslationX(dp(30));
+        v.animate().alpha(1f).translationX(0f).setDuration(240)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+    }
+    private void slideOut(final View v, final Runnable end) {
+        if (v == null || v.getVisibility() != View.VISIBLE) {
+            if (end != null) end.run();
+            return;
+        }
+        v.animate().alpha(0f).translationX(dp(24)).setDuration(190)
+                .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                .withEndAction(() -> {
+                    v.setVisibility(View.GONE);
+                    v.setAlpha(1f);
+                    v.setTranslationX(0f);
+                    if (end != null) end.run();
+                }).start();
+    }
+    private final Runnable liveTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!base.isEmpty() && uptimeBase >= 0 && uptimeAt > 0 && statC != null) {
+                int sec = (int) (uptimeBase + (SystemClock.elapsedRealtime() - uptimeAt) / 1000);
+                statC.setText(fmtUptime(sec));
+            }
+            ui.postDelayed(this, 1000);
+        }
+    };
+    private final Runnable livePoll = new Runnable() {
+        @Override
+        public void run() {
+            if (!base.isEmpty()) refreshStats();
+            ui.postDelayed(this, 8000);
+        }
+    };
+    private void startLive() {
+        ui.removeCallbacks(liveTick);
+        ui.removeCallbacks(livePoll);
+        ui.post(liveTick);
+        ui.postDelayed(livePoll, 6000);
+    }
+    private void stopLive() {
+        ui.removeCallbacks(liveTick);
+        ui.removeCallbacks(livePoll);
+    }
     private View buildAbout() {
         ScrollView sc = new ScrollView(this);
         sc.setFillViewport(true);
@@ -734,19 +864,41 @@ public class MainActivity extends Activity {
 
         LinearLayout list = colBox();
         list.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
-        list.addView(aboutRow(IconView.LINK, "协议", "Leyline v2"));
+        View rowProto = aboutRow(IconView.LINK, "协议", "Leyline v2");
+        rowProto.setOnClickListener(v -> openSubPage("协议", "LEYLINE · PROTOCOL",
+                detailCard("Leyline v2\n\n三步握手：ping → handshake → auth。\n认证后拿到 7 天会话，下载链接一次性签发。\n口令与设备名都能由服务端配置。")));
+        list.addView(rowProto);
         list.addView(aboutDivider());
-        list.addView(aboutRow(IconView.NODE, "端口", "8080"));
+        View rowPort = aboutRow(IconView.NODE, "端口", String.valueOf(ServerService.port()));
+        rowPort.setOnClickListener(v -> openSubPage("端口", "LISTEN PORT",
+                detailCard("HTTP 服务监听 " + ServerService.port() + "。\n\n只在局域网内可达，不映射公网。端口改在服务端脚本里。")));
+        list.addView(rowPort);
         aboutNodes = Ui.tv(this, "0 个", 11.5f, Ui.MUTED, Ui.MONO);
-        list.addView(aboutRowValue(IconView.SCAN, "已知节点", aboutNodes));
-list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
+        View rowKnow = aboutRowValue(IconView.SCAN, "已知节点", aboutNodes);
+        rowKnow.setOnClickListener(v -> openSubPage("已知节点", "DISCOVERED", detailCard(knownNodesText())));
+        list.addView(rowKnow);
+        View rowRoot = aboutRow(IconView.HOME, "存储根目录", "/sdcard");
+        rowRoot.setOnClickListener(v -> openSubPage("存储根目录", "ROOT PATH",
+                detailCard("对外暴露的根目录是 /sdcard。\n\n文件站只能在本机这一层下面活动，不会越界。")));
+        list.addView(rowRoot);
         list.addView(aboutDivider());
         list.addView(drawerItem(IconView.REFRESH, "下载管理", "查看并打开 App 下载的文件", this::showDownloadsPage, false));
         list.addView(aboutDivider());
         aboutPerm = Ui.tv(this, "未授予", 11.5f, Ui.GOLD, Ui.MONO);
-        list.addView(aboutRowValue(IconView.LOCK, "存储权限", aboutPerm));
+        View rowPerm = aboutRowValue(IconView.LOCK, "存储权限", aboutPerm);
+        rowPerm.setOnClickListener(v -> openSubPage("存储权限", "ALL FILES ACCESS",
+                detailCard(hasAllFiles() ? "已授予「所有文件访问权限」，文件站可以读取 /sdcard 下的内容。" : "还没授予「所有文件访问权限」。\n\n去系统设置 → 应用 → 地脉直连 → 权限，打开文件管理相关开关，回来后重新进这个页面确认。")));
+        list.addView(rowPerm);
         list.addView(aboutDivider());
-        list.addView(aboutRow(IconView.INFO, "开源仓库", "github/leyline-repo"));
+        View rowRepo = aboutRow(IconView.INFO, "开源仓库", "github/ku-134/leyline");
+        rowRepo.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ku-134/leyline")));
+            } catch (Exception e) {
+                Toast.makeText(this, "没有可以打开网页的应用", Toast.LENGTH_SHORT).show();
+            }
+        });
+        list.addView(rowRepo);
         box.addView(list, top(22));
 
         TextView foot = Ui.tv(this, "世界树之下，所有相遇都算数。", 10.5f, Ui.DIM, Ui.SANS);
@@ -1199,7 +1351,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
     }
 
     private void updateDrawer() {
-        if (drawerStatus == null) return;
+        if (drawerStatus != null) {
         if (!base.isEmpty()) {
             drawerStatus.setText("守护中 · 已连接 " + hostOf(base));
             drawerStatus.setTextColor(Ui.JADE);
@@ -1210,6 +1362,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             drawerStatus.setTextColor(scanning ? Ui.GOLD : Ui.MUTED);
             drawerDot.setColor(scanning ? Ui.GOLD : Ui.DIM);
             drawerSub.setText("LEYLINE · v" + VERSION);
+        }
         }
         if (drawerServerSub != null) {
             if (ServerService.isRunning()) {
@@ -1834,6 +1987,8 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
         hideFiles();
         if (statB != null) statB.setText("—");
         if (statC != null) statC.setText("—");
+        uptimeBase = -1;
+        uptimeAt = 0;
         setState(ST_OFF);
         renderNodes();
         log(2, "已断开 " + old);
@@ -1959,6 +2114,13 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             wantServer = false;
             toggleServer();
         }
+        startLive();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopLive();
     }
 
     private void restartServer() {
@@ -1981,7 +2143,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             ui.post(() -> {
                 if (!url.equals(base)) return;
                 if (count >= 0) statB.setText(fmtCount(count));
-                if (uptime >= 0) statC.setText(fmtUptime(uptime));
+                if (uptime >= 0) { statC.setText(fmtUptime(uptime)); uptimeBase = uptime; uptimeAt = SystemClock.elapsedRealtime(); }
                 if (count >= 0) log(1, "节点统计：文件 " + count + " 个 / " + fmtSize(size));
             });
         });
@@ -2153,7 +2315,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
             return;
         }
         if (filesPage == null) buildFilesPage();
-        filesPage.setVisibility(View.VISIBLE);
+        slideIn(filesPage);
         if (tabBar != null) tabBar.setVisibility(View.GONE);
         try {
             CookieManager cm = CookieManager.getInstance();
@@ -2167,7 +2329,7 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
 
     private void hideFiles() {
         if (filesPage != null && filesPage.getVisibility() == View.VISIBLE) {
-            filesPage.setVisibility(View.GONE);
+            slideOut(filesPage, null);
         }
         if (tabBar != null && tabBar.getVisibility() == View.GONE) {
             tabBar.setVisibility(View.VISIBLE);
@@ -2353,11 +2515,11 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
     private void showDownloadsPage() {
         if (downloadsPage == null) buildDownloadsPage();
         renderDownloads();
-        downloadsPage.setVisibility(View.VISIBLE);
+        slideIn(downloadsPage);
         if (tabBar != null) tabBar.setVisibility(View.GONE);
     }
     private void hideDownloadsPage() {
-        if (downloadsPage != null) downloadsPage.setVisibility(View.GONE);
+        slideOut(downloadsPage, null);
         boolean fileOn = filesPage != null && filesPage.getVisibility() == View.VISIBLE;
         if (tabBar != null && !fileOn) tabBar.setVisibility(View.VISIBLE);
     }
@@ -2759,6 +2921,10 @@ list.addView(aboutRow(IconView.HOME, "存储根目录", "/sdcard"));
     public void onBackPressed() {
         if (overlayLayer != null && overlayLayer.getVisibility() == View.VISIBLE) {
             hideOverlay();
+            return;
+        }
+        if (subVisible()) {
+            closeSubPage();
             return;
         }
         if (drawerOpen) {
