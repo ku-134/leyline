@@ -180,7 +180,7 @@ public class MainActivity extends Activity {
     private boolean drawerOpen = false;
     private FrameLayout subLayer;
     private WorldTree nodeTree;
-    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc, nodeOpenBtn;
+    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc, nodeOpenBtn, enterBtn;
     private TextView localCount, lanCount;
     private LinearLayout localList, lanList;
     private int uptimeBase = -1;
@@ -680,14 +680,14 @@ public class MainActivity extends Activity {
 
         LinearLayout acts = rowBox();
         acts.setPadding(0, dp(10), 0, 0);
-        acts.addView(actionTile(IconView.SCAN, "扫描局域网", this::discover, true),
+        acts.addView(actionTile(IconView.SCAN, "扫描局域网", this::discover, true, false),
                 new LinearLayout.LayoutParams(0, WC, 1f));
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, WC, 1f);
         alp.leftMargin = dp(8);
-        acts.addView(actionTile(IconView.PLUS, "手动地址", this::showManualOverlay, false), alp);
+        acts.addView(actionTile(IconView.PLUS, "手动地址", this::showManualOverlay, false, false), alp);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, WC, 1f);
         blp.leftMargin = dp(8);
-        acts.addView(actionTile(IconView.LINK, "文件站", this::showFiles, false), blp);
+        acts.addView(actionTile(IconView.X, "断开连接", this::disconnect, false, true), blp);
         box.addView(acts);
 
         scanTitle = Ui.tv(this, "待机中", 11.5f, Ui.MUTED, Ui.MED);
@@ -704,7 +704,7 @@ public class MainActivity extends Activity {
         LinearLayout sec1 = rowBox();
         sec1.setGravity(Gravity.CENTER_VERTICAL);
         sec1.setPadding(0, dp(18), 0, dp(8));
-        sec1.addView(Ui.tv(this, "本机节点", 13.5f, Ui.TEXT, Ui.BOLD),
+        sec1.addView(Ui.tv(this, "设备", 13.5f, Ui.TEXT, Ui.BOLD),
                 new LinearLayout.LayoutParams(0, WC, 1f));
         localCount = Ui.tv(this, "0", 11, Ui.MUTED, Ui.MONO);
         sec1.addView(localCount);
@@ -712,52 +712,30 @@ public class MainActivity extends Activity {
         localList = colBox();
         box.addView(localList);
 
-        LinearLayout sec2 = rowBox();
-        sec2.setGravity(Gravity.CENTER_VERTICAL);
-        sec2.setPadding(0, dp(18), 0, dp(8));
-        sec2.addView(Ui.tv(this, "局域网节点", 13.5f, Ui.TEXT, Ui.BOLD),
-                new LinearLayout.LayoutParams(0, WC, 1f));
-        lanCount = Ui.tv(this, "0", 11, Ui.MUTED, Ui.MONO);
-        sec2.addView(lanCount);
-        box.addView(sec2);
-        lanList = colBox();
-        box.addView(lanList);
-
         box.addView(hDivider(18));
 
-        LinearLayout danger = rowBox();
-        danger.setGravity(Gravity.CENTER_VERTICAL);
-        danger.setPadding(dp(14), dp(13), dp(14), dp(13));
-        danger.setBackground(Ui.round(this, 0x14FF6B6B, dp(15), 0x44FF6B6B, dp(1)));
-        danger.addView(new IconView(this, IconView.X, Ui.DANGER),
-                new LinearLayout.LayoutParams(dp(16), dp(16)));
-        TextView dt = Ui.tv(this, "断开连接", 13, Ui.DANGER, Ui.MED);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, WC, 1f);
-        dlp.leftMargin = dp(10);
-        danger.addView(dt, dlp);
-        danger.addView(Ui.tv(this, "清掉会话，回到主页", 10.5f, Ui.DIM, Ui.SANS));
-        danger.setOnClickListener(v -> disconnect());
-        press(danger);
-        box.addView(danger, top(14));
+        enterBtn = primaryButton(base.isEmpty() ? "先连接一个节点" : "进入文件站", this::showFiles);
+        box.addView(enterBtn, top(14));
 
         sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
     }
 
-    private View actionTile(int icon, String label, final Runnable r, boolean primary) {
+    private View actionTile(int icon, String label, final Runnable r, boolean primary, boolean danger) {
+        int tint = danger ? Ui.DANGER : (primary ? Ui.JADE : Ui.MUTED);
         LinearLayout t = colBox();
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(4), dp(11), dp(4), dp(9));
-        t.setBackground(Ui.round(this, primary ? 0x263BE0A0 : Ui.SURF, dp(16),
-                primary ? 0x663BE0A0 : Ui.LINE, dp(1)));
+        t.setBackground(Ui.round(this, danger ? 0x14FF7A7A : (primary ? 0x263BE0A0 : Ui.SURF), dp(16),
+                danger ? 0x44FF7A7A : (primary ? 0x663BE0A0 : Ui.LINE), dp(1)));
         FrameLayout ic = new FrameLayout(this);
-        ic.setBackground(Ui.circle(primary ? Ui.JADE_DIM : Ui.SURF2));
-        IconView iv = new IconView(this, icon, primary ? Ui.JADE : Ui.MUTED);
+        ic.setBackground(Ui.circle(danger ? 0x1AFF7A7A : (primary ? Ui.JADE_DIM : Ui.SURF2)));
+        IconView iv = new IconView(this, icon, tint);
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(18), dp(18));
         ilp.gravity = Gravity.CENTER;
         ic.addView(iv, ilp);
         t.addView(ic, new LinearLayout.LayoutParams(dp(38), dp(38)));
-        TextView lb = Ui.tv(this, label, 11.5f, primary ? Ui.JADE : Ui.MUTED, Ui.MED);
+        TextView lb = Ui.tv(this, label, 11.5f, tint, Ui.MED);
         lb.setGravity(Gravity.CENTER);
         lb.setPadding(0, dp(7), 0, 0);
         t.addView(lb, new LinearLayout.LayoutParams(MP, WC));
@@ -900,6 +878,7 @@ public class MainActivity extends Activity {
     private final Runnable liveTick = new Runnable() {
         @Override
         public void run() {
+            updateNodeHero();
             if (!base.isEmpty() && uptimeBase >= 0 && uptimeAt > 0 && statC != null) {
                 int sec = (int) (uptimeBase + (SystemClock.elapsedRealtime() - uptimeAt) / 1000);
                 statC.setText(fmtUptime(sec));
@@ -1520,6 +1499,7 @@ public class MainActivity extends Activity {
             heroName.setText("无主节点");
             heroIp.setText(scanning ? "正在扫描局域网…" : "等待地脉应答");
         }
+        if (enterBtn != null) enterBtn.setText(base.isEmpty() ? "先连接一个节点" : "进入文件站");
         if (goBtn != null) {
             if (!base.isEmpty()) goBtn.setText("进入文件站");
             else goBtn.setText(scanning ? "扫描中…" : "寻找地脉节点");
@@ -1566,7 +1546,7 @@ public class MainActivity extends Activity {
         if (ServerService.isRunning()) {
             showConfirmOverlay("关闭本机节点？", "关闭后局域网里就看不到这台设备了，正在连着的会话也会断。", "关闭", this::toggleServer);
         } else {
-            toggleServer();
+            showConfirmOverlay("开放本机节点？", "开放后，同一局域网内的设备就能在这台手机上浏览 /sdcard。", "开放", this::toggleServer);
         }
     }
 
@@ -1612,15 +1592,14 @@ public class MainActivity extends Activity {
         homeList.removeAllViews();
 
         if (localList != null) localList.removeAllViews();
-        if (lanList != null) lanList.removeAllViews();
-        int ln = 0, wn = 0;
+        int ln = 0;
         if (nodes.isEmpty()) {
             homeList.addView(emptyHint());
             if (localList != null) localList.addView(emptyHint());
         } else {
             java.util.LinkedHashMap<String, java.util.List<Node>> groups = new java.util.LinkedHashMap<>();
             for (Node n : nodes) {
-                String key = (n.device == null || n.device.isEmpty()) ? "u:" + n.url : n.device;
+                String key = (n.device == null || n.device.isEmpty()) ? "h:" + n.host : n.device;
                 java.util.List<Node> g = groups.get(key);
                 if (g == null) { g = new java.util.ArrayList<>(); groups.put(key, g); }
                 g.add(n);
@@ -1630,12 +1609,11 @@ public class MainActivity extends Activity {
                 boolean local = false;
                 for (Node n : g) { if (n.local) { local = true; break; } }
                 homeList.addView(groupCard(g), top(8));
-                if (local) { if (localList != null) localList.addView(groupCard(g), top(8)); ln++; }
-                else { if (lanList != null) lanList.addView(groupCard(g), top(8)); wn++; }
+                if (localList != null) localList.addView(groupCard(g), top(8));
+                ln++;
             }
         }
         if (localCount != null) localCount.setText(String.valueOf(ln));
-        if (lanCount != null) lanCount.setText(String.valueOf(wn));
         updateNodeHero();
         updateHome();
     }
