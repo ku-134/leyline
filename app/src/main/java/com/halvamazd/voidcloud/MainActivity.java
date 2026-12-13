@@ -180,7 +180,7 @@ public class MainActivity extends Activity {
     private boolean drawerOpen = false;
     private FrameLayout subLayer;
     private WorldTree nodeTree;
-    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc;
+    private TextView nodePill, nodeNameV, nodeIpV, nodeLat, nodeSec, nodeSrc, nodeOpenBtn;
     private TextView localCount, lanCount;
     private LinearLayout localList, lanList;
     private int uptimeBase = -1;
@@ -625,6 +625,13 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(WC, WC);
         tagLp.leftMargin = dp(9);
         titleRow.addView(tag, tagLp);
+        titleRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        nodeOpenBtn = Ui.tv(this, "未开放", 11, Ui.MUTED, Ui.MED);
+        nodeOpenBtn.setGravity(Gravity.CENTER);
+        nodeOpenBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        nodeOpenBtn.setBackground(Ui.round(this, Ui.SURF, dp(99), Ui.LINE, dp(1)));
+        nodeOpenBtn.setOnClickListener(v -> toggleOwnNode());
+        titleRow.addView(nodeOpenBtn);
         box.addView(titleRow);
         TextView subtitle = Ui.tv(this, "本机与局域网里的地脉", 11, Ui.MUTED, Ui.SANS);
         subtitle.setPadding(0, dp(4), 0, dp(0));
@@ -686,8 +693,8 @@ public class MainActivity extends Activity {
         scanTitle = Ui.tv(this, "待机中", 11.5f, Ui.MUTED, Ui.MED);
         scanSub = Ui.tv(this, "点上面的扫描按钮", 10.5f, Ui.DIM, Ui.SANS);
         LinearLayout scanRow = rowBox();
-        scanRow.setGravity(Gravity.CENTER_VERTICAL);
-        scanRow.setPadding(dp(4), dp(10), dp(4), 0);
+        scanRow.setGravity(Gravity.CENTER);
+        scanRow.setPadding(0, dp(10), 0, 0);
         scanRow.addView(scanTitle);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WC, WC);
         slp.leftMargin = dp(8);
@@ -740,7 +747,9 @@ public class MainActivity extends Activity {
     private View actionTile(int icon, String label, final Runnable r, boolean primary) {
         LinearLayout t = colBox();
         t.setGravity(Gravity.CENTER);
-        t.setPadding(0, dp(10), 0, dp(8));
+        t.setPadding(dp(4), dp(11), dp(4), dp(9));
+        t.setBackground(Ui.round(this, primary ? 0x263BE0A0 : Ui.SURF, dp(16),
+                primary ? 0x663BE0A0 : Ui.LINE, dp(1)));
         FrameLayout ic = new FrameLayout(this);
         ic.setBackground(Ui.circle(primary ? Ui.JADE_DIM : Ui.SURF2));
         IconView iv = new IconView(this, icon, primary ? Ui.JADE : Ui.MUTED);
@@ -749,8 +758,9 @@ public class MainActivity extends Activity {
         ic.addView(iv, ilp);
         t.addView(ic, new LinearLayout.LayoutParams(dp(38), dp(38)));
         TextView lb = Ui.tv(this, label, 11.5f, primary ? Ui.JADE : Ui.MUTED, Ui.MED);
+        lb.setGravity(Gravity.CENTER);
         lb.setPadding(0, dp(7), 0, 0);
-        t.addView(lb);
+        t.addView(lb, new LinearLayout.LayoutParams(MP, WC));
         t.setOnClickListener(v -> r.run());
         press(t);
         return t;
@@ -1552,8 +1562,23 @@ public class MainActivity extends Activity {
         updateNodeHero();
     }
 
+    private void toggleOwnNode() {
+        if (ServerService.isRunning()) {
+            showConfirmOverlay("关闭本机节点？", "关闭后局域网里就看不到这台设备了，正在连着的会话也会断。", "关闭", this::toggleServer);
+        } else {
+            toggleServer();
+        }
+    }
+
     private void updateNodeHero() {
         if (nodePill == null) return;
+        if (nodeOpenBtn != null) {
+            boolean open = ServerService.isRunning();
+            nodeOpenBtn.setText(open ? "已开放" : "未开放");
+            nodeOpenBtn.setTextColor(open ? Ui.JADE : Ui.GOLD);
+            nodeOpenBtn.setBackground(Ui.round(this, open ? 0x263BE0A0 : 0x1AEFC98A, dp(99),
+                    open ? 0x663BE0A0 : 0x44EFC98A, dp(1)));
+        }
         if (!base.isEmpty()) {
             boolean ready = connState == ST_CONNECTED;
             nodePill.setText(ready ? "已连接" : "连接中…");
