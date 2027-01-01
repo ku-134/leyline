@@ -24,6 +24,9 @@ public class IconView extends View {
     public static final int PLUS = 11;
     public static final int LINK = 12;
     public static final int INFO = 13;
+    public static final int UPLOAD = 14;
+    public static final int SHARE = 15;
+    public static final int TRASH = 16;
 
     private int type;
     private int color;
@@ -158,6 +161,28 @@ public class IconView extends View {
                 p.setStyle(Paint.Style.FILL);
                 c.drawCircle(12, 7.8f, 1.1f, p);
                 p.setStyle(Paint.Style.STROKE);
+                break;
+            case UPLOAD:
+                c.drawLine(12, 19, 12, 5.6f, p);
+                c.drawLine(7.2f, 10.4f, 12, 5.6f, p);
+                c.drawLine(16.8f, 10.4f, 12, 5.6f, p);
+                c.drawLine(4.6f, 20, 19.4f, 20, p);
+                break;
+            case SHARE:
+                c.drawCircle(17.4f, 5.6f, 2.6f, p);
+                c.drawCircle(6.4f, 12, 2.6f, p);
+                c.drawCircle(17.4f, 18.4f, 2.6f, p);
+                c.drawLine(8.6f, 10.8f, 15.2f, 6.8f, p);
+                c.drawLine(8.6f, 13.2f, 15.2f, 17.2f, p);
+                break;
+            case TRASH:
+                c.drawLine(4.6f, 6.6f, 19.4f, 6.6f, p);
+                c.drawLine(9.4f, 6.6f, 9.4f, 4.4f, p);
+                c.drawLine(14.6f, 6.6f, 14.6f, 4.4f, p);
+                c.drawLine(9.4f, 4.4f, 14.6f, 4.4f, p);
+                c.drawLine(6.4f, 6.6f, 7.4f, 19.6f, p);
+                c.drawLine(17.6f, 6.6f, 16.6f, 19.6f, p);
+                c.drawLine(7.4f, 19.6f, 16.6f, 19.6f, p);
                 break;
             default:
                 break;

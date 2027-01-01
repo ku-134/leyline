@@ -43,6 +43,31 @@ public class ServerService extends Service {
         lastError = "";
     }
 
+    public static java.util.List<CloudServer.SessionInfo> sessions() {
+        CloudServer s = server;
+        return s == null ? new java.util.ArrayList<CloudServer.SessionInfo>() : s.sessionList();
+    }
+
+    public static java.util.List<CloudServer.AuditRow> audit() {
+        CloudServer s = server;
+        return s == null ? new java.util.ArrayList<CloudServer.AuditRow>() : s.auditList();
+    }
+
+    public static boolean kick(String sid) {
+        CloudServer s = server;
+        return s != null && s.kickSession(sid);
+    }
+
+    public static int kickAll(String reason) {
+        CloudServer s = server;
+        return s == null ? 0 : s.kickAllSessions(reason);
+    }
+
+    public static void onNetworkChanged() {
+        CloudServer s = server;
+        if (s != null) s.onNetworkChanged();
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();

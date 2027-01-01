@@ -1075,17 +1075,29 @@
   function upload(i, files) {
     if (!files || !files.length) return;
     var dir = panes[i].dir, idx = 0;
+    function vb() { try { return (window.VoidApp && window.VoidApp.uploadStarted) ? window.VoidApp : null; } catch (e) { return null; } }
     function next() {
       if (idx >= files.length) { toast('上传完成'); load(i, dir, { history: false }); return; }
       var f = files[idx++];
+      var rid = 'u' + Date.now() + '_' + idx;
+      var b = vb();
+      try { if (b) b.uploadStarted(rid, f.name, dir, f.size || 0); } catch (e) {}
       toast('上传 ' + idx + '/' + files.length + '：' + f.name);
       var xhr = new XMLHttpRequest();
       xhr.open('PUT', '/api/upload?path=' + enc(dir) + '&name=' + enc(f.name));
+      xhr.upload.onprogress = function (ev) {
+        try { if (b && b.uploadProgress && ev.lengthComputable) b.uploadProgress(rid, ev.loaded, ev.total); } catch (e) {}
+      };
       xhr.onload = function () {
-        if (xhr.status >= 200 && xhr.status < 300) next();
+        var ok = xhr.status >= 200 && xhr.status < 300;
+        try { if (b && b.uploadFinished) b.uploadFinished(rid, ok, ok ? '' : ('HTTP ' + xhr.status)); } catch (e) {}
+        if (ok) next();
         else toast('上传失败：' + f.name);
       };
-      xhr.onerror = function () { toast('上传出错：' + f.name); };
+      xhr.onerror = function () {
+        try { if (b && b.uploadFinished) b.uploadFinished(rid, false, '网络错误'); } catch (e) {}
+        toast('上传出错：' + f.name);
+      };
       xhr.send(f);
     }
     next();

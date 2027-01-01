@@ -14,7 +14,12 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -44,6 +49,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -56,19 +62,24 @@ import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -78,7 +89,7 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 1001;
     private static final int[] PORTS = {8080, 8081, 8000, 5000, 8765, 9000, 3000};
     private static final String PROBE = "nahida";
-    private static final String VERSION = "4.2";
+    private static final String VERSION = "4.8.2";
 
     private static final int ST_OFF = 0;
     private static final int ST_CONNECTED = 1;
@@ -99,6 +110,9 @@ public class MainActivity extends Activity {
         String device = "";
         String name = "";
         String engine = "";
+        String version = "";
+        String remark = "";
+        boolean bound = false;
 
         Node(String u) {
             url = u;
@@ -129,6 +143,47 @@ public class MainActivity extends Activity {
         LinearLayout root;
         IconView icon;
         TextView label;
+    }
+
+    /** 一次上传任务的记录。内存里活着，同时落到 SharedPreferences。 */
+    private static class UploadTask {
+        String id = "";
+        String name = "";
+        String dir = "";
+        long total = 0;
+        long sent = 0;
+        String state = "running"; // running / done / failed
+        String error = "";
+        long at = 0;
+
+        String toJson() {
+            StringBuilder sb = new StringBuilder("{");
+            sb.append("\"id\":\"").append(escJson(id)).append("\"");
+            sb.append(",\"name\":\"").append(escJson(name)).append("\"");
+            sb.append(",\"dir\":\"").append(escJson(dir)).append("\"");
+            sb.append(",\"total\":").append(total);
+            sb.append(",\"sent\":").append(sent);
+            sb.append(",\"state\":\"").append(escJson(state)).append("\"");
+            sb.append(",\"error\":\"").append(escJson(error)).append("\"");
+            sb.append(",\"at\":").append(at);
+            sb.append('}');
+            return sb.toString();
+        }
+
+        static UploadTask fromJson(String s) {
+            UploadTask t = new UploadTask();
+            if (s == null) return t;
+            t.id = jsonStr(s, "id");
+            t.name = jsonStr(s, "name");
+            t.dir = jsonStr(s, "dir");
+            t.total = jsonNum(s, "total");
+            t.sent = jsonNum(s, "sent");
+            t.state = jsonStr(s, "state");
+            t.error = jsonStr(s, "error");
+            t.at = jsonNum(s, "at");
+            if (t.state.isEmpty()) t.state = "running";
+            return t;
+        }
     }
 
     private final List<Node> nodes = new ArrayList<>();
@@ -172,9 +227,17 @@ public class MainActivity extends Activity {
     private TextView fileSideLbl;
     private FrameLayout downloadsPage;
     private LinearLayout downloadsList;
+    private LinearLayout transferChips;
+    private TextView transferStat;
+    private HorizontalScrollView transferChipScroll;
     private boolean previewMode;
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
+
+    // 传输管理：上传任务 + 下载元数据
+    private final List<UploadTask> uploadTasks = new ArrayList<>();
+    private int transferFilter = 0; // 0 全部 / 1 下载 / 2 上传 / 3 进行中 / 4 已完成 / 5 失败
+    private boolean transferPolling = false;
 
     private View panel;
     private View mask;
@@ -205,6 +268,24 @@ public class MainActivity extends Activity {
     private TextView goBtn;
     private LinearLayout homeList;
     private TextView homeCount;
+    private LinearLayout homeBoundList;
+    private TextView homeBoundCount;
+    private TextView serviceBtn;
+    private LinearLayout serviceBox;
+    private String serviceSig = "";
+    private int lastNetMode = -1; // -1 未知 / 0 断网 / 1 局域网 / 2 蜂窝
+    private boolean netNoticeShown = false;
+    private boolean healthChecking = false;
+
+    // 发现：mDNS 主通道 + UDP 广播兜底
+    private NsdManager nsd;
+    private NsdManager.DiscoveryListener nsdListener;
+    private boolean nsdRunning = false;
+    private boolean nsdResolving = false;
+    private final Queue<NsdServiceInfo> nsdQueue = new ArrayDeque<>();
+    private ConnectivityManager cm;
+    private ConnectivityManager.NetworkCallback netCb;
+    private long lastNetDiscover = 0;
 
     private WorldTree stageTree;
     private TextView stageTitle;
@@ -219,8 +300,8 @@ public class MainActivity extends Activity {
     private ScrollView logScroll;
     private LinearLayout filterRow;
 
-    private TextView aboutNodes;
-    private TextView aboutPerm;
+    private TextView logNodes;
+    private TextView logPort;
     private boolean permOk = false;
 
     @Override
@@ -235,6 +316,10 @@ public class MainActivity extends Activity {
         loadNodes();
         buildUi();
         log(1, "地脉直连 v" + VERSION + " 启动");
+        CloudServer.setAppLog(msg -> ui.post(() -> log(1, "服务 · " + msg)));
+        registerNetWatch();
+        startMdnsDiscovery();
+        ui.postDelayed(this::handleNetworkState, 500);
 
         String last = prefs().getString("last_base", "");
         String sess = prefs().getString("session", "");
@@ -597,6 +682,17 @@ public class MainActivity extends Activity {
         });
         box.addView(goBtn, top(16));
 
+        LinearLayout bsec = rowBox();
+        bsec.setGravity(Gravity.CENTER_VERTICAL);
+        bsec.setPadding(0, dp(22), 0, dp(8));
+        bsec.addView(Ui.tv(this, "已绑定设备", 15, Ui.TEXT, Ui.BOLD),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        homeBoundCount = Ui.tv(this, "0 台", 11, Ui.MUTED, Ui.MONO);
+        bsec.addView(homeBoundCount);
+        box.addView(bsec);
+        homeBoundList = colBox();
+        box.addView(homeBoundList);
+
         LinearLayout sec = rowBox();
         sec.setGravity(Gravity.CENTER_VERTICAL);
         sec.setPadding(0, dp(22), 0, dp(8));
@@ -784,10 +880,36 @@ public class MainActivity extends Activity {
         logTree = new WorldTree(this);
         mini.addView(logTree, new FrameLayout.LayoutParams(dp(36), dp(36)));
         topRow.addView(mini, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        serviceBtn = Ui.tv(this, "服务", 10.5f, Ui.JADE, Ui.MED);
+        serviceBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        serviceBtn.setBackground(Ui.round(this, Ui.JADE_DIM, dp(8), Ui.LINE_STRONG, dp(1)));
+        serviceBtn.setOnClickListener(v -> showServiceOverlay());
+        LinearLayout.LayoutParams svcLp = new LinearLayout.LayoutParams(WC, WC);
+        svcLp.leftMargin = dp(9);
+        topRow.addView(serviceBtn, svcLp);
         page.addView(topRow);
 
+        // 从「关于」搬过来的链路信息：协议 / 端口 / 已知节点
+        LinearLayout info = rowBox();
+        info.setGravity(Gravity.CENTER_VERTICAL);
+        info.setPadding(dp(4), dp(11), dp(4), dp(11));
+        info.setBackground(Ui.round(this, Ui.SURF, dp(14), Ui.LINE, dp(1)));
+        TextView logProtoV = Ui.tv(this, "Leyline v2", 12.5f, Ui.TEXT, Ui.MONO);
+        logPort = Ui.tv(this, String.valueOf(ServerService.port()), 12.5f, Ui.TEXT, Ui.MONO);
+        logNodes = Ui.tv(this, nodes.size() + " 个", 12.5f, Ui.TEXT, Ui.MONO);
+        info.addView(logInfoCol(logProtoV, "协议"));
+        info.addView(statDivider());
+        info.addView(logInfoCol(logPort, "端口"));
+        info.addView(statDivider());
+        info.addView(logInfoCol(logNodes, "已知节点"));
+        info.setOnClickListener(v -> openSubPage("链路信息", "LEYLINE · LINK",
+                detailCard("协议 Leyline v2\n端口 " + ServerService.port()
+                        + "\n已知节点 " + nodes.size() + " 个\n\n" + knownNodesText())));
+        page.addView(info, top(2));
+
         filterRow = rowBox();
-        filterRow.setPadding(0, 0, 0, dp(12));
+        filterRow.setPadding(0, dp(12), 0, dp(10));
         page.addView(filterRow);
 
         logScroll = new ScrollView(this);
@@ -796,13 +918,130 @@ public class MainActivity extends Activity {
         logList.setPadding(dp(11), dp(10), dp(11), dp(12));
         logScroll.addView(logList, new FrameLayout.LayoutParams(MP, WC));
 
-        page.addView(logScroll, new LinearLayout.LayoutParams(MP, 0, 1f));
+        // 日志窗口收小一点，靠上放，不再一路撑到底
+        int logH = Math.max(dp(220), (int) (getResources().getDisplayMetrics().heightPixels * 0.36f));
+        page.addView(logScroll, new LinearLayout.LayoutParams(MP, logH));
 
         TextView tip = Ui.tv(this, "日志只写本机，不上传。", 10.5f, Ui.DIM, Ui.SANS);
-        tip.setGravity(Gravity.CENTER);
-        tip.setPadding(0, dp(10), 0, dp(4));
+        tip.setGravity(Gravity.START);
+        tip.setPadding(dp(4), dp(10), 0, dp(4));
         page.addView(tip);
         return centeredFull(page);
+    }
+
+    private LinearLayout logInfoCol(TextView value, String label) {
+        LinearLayout c = colBox();
+        c.setGravity(Gravity.CENTER);
+        c.addView(value);
+        TextView l = Ui.tv(this, label, 9.5f, Ui.MUTED, Ui.SANS);
+        l.setGravity(Gravity.CENTER);
+        l.setPadding(0, dp(2), 0, 0);
+        c.addView(l);
+        c.setLayoutParams(new LinearLayout.LayoutParams(0, WC, 1f));
+        return c;
+    }
+
+    private void showServiceOverlay() {
+        LinearLayout card = openOverlay("服务操作");
+        if (card == null) return;
+        if (!ServerService.isRunning()) {
+            addBody(card, Ui.tv(this, "本机节点没有开放。\n开放之后，这里能实时看到在线会话、服务操作记录，也能让某个会话下线。",
+                    12, Ui.MUTED, Ui.SANS));
+            addActions(card, null, "知道了", null);
+            return;
+        }
+        serviceSig = "";
+        serviceBox = colBox();
+        addBody(card, serviceBox);
+        renderServiceSessions(serviceBox);
+
+        List<CloudServer.AuditRow> al = ServerService.audit();
+        if (!al.isEmpty()) {
+            addBody(card, Ui.tv(this, "最近服务操作", 12, Ui.JADE, Ui.MED));
+            int from = Math.max(0, al.size() - 6);
+            for (int i = from; i < al.size(); i++) {
+                CloudServer.AuditRow a = al.get(i);
+                String line = FMT.format(new Date(a.t)) + "  "
+                        + (a.sid.isEmpty() ? "—" : a.sid) + "  " + a.action
+                        + (a.target.isEmpty() ? "" : " " + a.target)
+                        + (a.result.isEmpty() ? "" : " · " + a.result);
+                TextView t = Ui.tv(this, line, 9.5f, 0xFF9DB8AC, Ui.MONO);
+                t.setLineSpacing(dp(2), 1f);
+                card.addView(t, top(4));
+            }
+        }
+        addActions(card, "关闭", null, null);
+
+        // 会话列表每秒自动刷新：踢掉的人如果自己重新连上，会立刻在这儿冒出来
+        final int seq = overlaySeq;
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (overlayLayer == null || overlayLayer.getVisibility() != View.VISIBLE) return;
+                if (overlaySeq != seq) return;
+                renderServiceSessions(serviceBox);
+                ui.postDelayed(this, 1000);
+            }
+        }, 1000);
+    }
+
+    private void renderServiceSessions(LinearLayout box) {
+        if (box == null) return;
+        List<CloudServer.SessionInfo> ss = ServerService.sessions();
+        StringBuilder sig = new StringBuilder();
+        for (CloudServer.SessionInfo si : ss) {
+            sig.append(si.id).append(':').append(si.ops).append(':').append(si.lastSeen)
+                    .append(':').append(si.lastOp).append(';');
+        }
+        sig.append(ServerService.isRunning());
+        String sigS = sig.toString();
+        if (sigS.equals(serviceSig)) return;
+        serviceSig = sigS;
+        box.removeAllViews();
+        if (!ServerService.isRunning()) {
+            box.addView(Ui.tv(this, "本机节点已停止", 11.5f, Ui.GOLD, Ui.SANS));
+            return;
+        }
+        box.addView(Ui.tv(this, "在线会话 · " + ss.size() + "（每秒刷新）", 12, Ui.JADE, Ui.MED));
+        if (ss.isEmpty()) {
+            TextView e = Ui.tv(this, "现在没有会话连着本机。", 11, Ui.DIM, Ui.SANS);
+            box.addView(e, top(5));
+        }
+        for (final CloudServer.SessionInfo si : ss) {
+            LinearLayout row = rowBox();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(8), dp(8));
+            row.setBackground(Ui.round(this, Ui.SURF, dp(12), Ui.LINE, dp(1)));
+            LinearLayout col = colBox();
+            String who = si.dev == null || si.dev.isEmpty() ? "未知设备" : shortDevice(si.dev);
+            col.addView(Ui.tv(this, si.id + " · " + who, 12, Ui.TEXT, Ui.MED));
+            String sub = (si.ip == null || si.ip.isEmpty() ? "?" : si.ip) + " · 操作 " + si.ops + " 次";
+            if (si.lastOp != null && !si.lastOp.isEmpty()) sub += "\n" + si.lastOp;
+            TextView subTv = Ui.tv(this, sub, 10, Ui.MUTED, Ui.MONO);
+            subTv.setLineSpacing(dp(2), 1f);
+            col.addView(subTv, top(2));
+            row.addView(col, new LinearLayout.LayoutParams(0, WC, 1f));
+            TextView kick = Ui.tv(this, "踢下线", 11.5f, Ui.DANGER, Ui.MED);
+            kick.setPadding(dp(9), dp(6), dp(6), dp(6));
+            kick.setOnClickListener(v -> {
+                hideOverlay();
+                showDangerConfirmOverlay("踢下线？",
+                        "会话 " + si.id + " 会立刻作废，它正在走的连接也会被切断，之后要重新验证口令。",
+                        "踢下线", () -> {
+                            boolean ok = ServerService.kick(si.id);
+                            log(ok ? 2 : 3, (ok ? "已让会话 " : "没能踢掉 ") + si.id);
+                            Toast.makeText(this, ok ? "已踢下线" : "会话已经不在了", Toast.LENGTH_SHORT).show();
+                            if (serviceBox != null) {
+                                serviceSig = "";
+                                renderServiceSessions(serviceBox);
+                            }
+                        });
+            });
+            row.addView(kick);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(MP, WC);
+            rlp.topMargin = dp(7);
+            box.addView(row, rlp);
+        }
     }
 
     private String knownNodesText() {
@@ -909,6 +1148,10 @@ public class MainActivity extends Activity {
             updateHome();
             updateDrawer();
             updateStage();
+            if (serviceBtn != null) {
+                int sn = ServerService.isRunning() ? ServerService.sessions().size() : -1;
+                serviceBtn.setText(sn >= 0 ? "服务 · " + sn : "服务");
+            }
             if (!base.isEmpty() && uptimeBase >= 0 && uptimeAt > 0 && statC != null) {
                 int sec = (int) (uptimeBase + (SystemClock.elapsedRealtime() - uptimeAt) / 1000);
                 statC.setText(fmtUptime(sec));
@@ -923,6 +1166,54 @@ public class MainActivity extends Activity {
             ui.postDelayed(this, 8000);
         }
     };
+
+    /** 每 5 秒探一次所有节点的 /api/ping —— 在线状态不是一次扫描定终身。 */
+    private final Runnable healthTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!healthChecking) checkNodesAlive();
+            ui.postDelayed(this, 5000);
+        }
+    };
+
+    private void checkNodesAlive() {
+        if (nodes.isEmpty() || healthChecking) return;
+        int nm = networkMode();
+        if (nm == 0 || nm == 2) return;
+        healthChecking = true;
+        final List<Node> snap = new ArrayList<>(nodes);
+        final boolean[] changed = {false};
+        for (final Node n : snap) {
+            final String u = n.url;
+            pool.execute(() -> {
+                long t0 = System.currentTimeMillis();
+                String r = http(u + "/api/ping", "GET", null, true);
+                final boolean ok = r != null && "voidcloud".equals(jsonField(r, "app"));
+                final int ms = ok ? (int) (System.currentTimeMillis() - t0) : -1;
+                ui.post(() -> {
+                    Node cur = findNode(u);
+                    if (cur == null) return;
+                    if (cur.latency != ms) changed[0] = true;
+                    cur.latency = ms;
+                    if (ok) {
+                        String ver = jsonField(r, "version");
+                        if (ver != null && !ver.isEmpty()) cur.version = ver;
+                        if (u.equals(base) && connState == ST_FAIL) {
+                            setState(ST_CONNECTED);
+                            log(1, "节点恢复了回应 " + hostOf(u));
+                        }
+                    } else if (u.equals(base) && connState == ST_CONNECTED) {
+                        setState(ST_FAIL);
+                        log(3, "节点没有回应 · " + hostOf(u));
+                    }
+                });
+            });
+        }
+        ui.postDelayed(() -> {
+            healthChecking = false;
+            if (changed[0]) renderNodes();
+        }, 2600);
+    }
     private void hideTabBar() {
         if (tabBar == null || tabBar.getVisibility() != View.VISIBLE) return;
         tabBar.animate().cancel();
@@ -949,12 +1240,15 @@ public class MainActivity extends Activity {
     private void startLive() {
         ui.removeCallbacks(liveTick);
         ui.removeCallbacks(livePoll);
+        ui.removeCallbacks(healthTick);
         ui.post(liveTick);
         ui.postDelayed(livePoll, 6000);
+        ui.postDelayed(healthTick, 4000);
     }
     private void stopLive() {
         ui.removeCallbacks(liveTick);
         ui.removeCallbacks(livePoll);
+        ui.removeCallbacks(healthTick);
     }
     private View buildAbout() {
         ScrollView sc = new ScrollView(this);
@@ -963,50 +1257,45 @@ public class MainActivity extends Activity {
         LinearLayout box = colBox();
         box.setPadding(dp(18), dp(4), dp(18), dp(110));
 
-        LinearLayout hero = colBox();
-        hero.setGravity(Gravity.CENTER);
+        // 顶部统一左对齐：图标 + 文字块，不再左一块居中一块
+        LinearLayout hero = rowBox();
+        hero.setGravity(Gravity.CENTER_VERTICAL);
         hero.setPadding(0, dp(18), 0, dp(6));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher);
-        hero.addView(logo, new LinearLayout.LayoutParams(dp(92), dp(92)));
-        hero.addView(Ui.tv(this, "地脉直连", 21, Ui.TEXT, Ui.BOLD), top(14));
-        TextView ver = Ui.tv(this, "VOIDCLOUD v" + VERSION + " · LEYLINE", 11, Ui.MUTED, Ui.MONO);
+        hero.addView(logo, new LinearLayout.LayoutParams(dp(64), dp(64)));
+        LinearLayout hc = colBox();
+        hc.setPadding(dp(14), 0, 0, 0);
+        hc.addView(Ui.tv(this, "地脉直连", 20, Ui.TEXT, Ui.BOLD));
+        TextView ver = Ui.tv(this, "VOIDCLOUD v" + VERSION + " · LEYLINE", 10.5f, Ui.MUTED, Ui.MONO);
         ver.setLetterSpacing(0.06f);
-        hero.addView(ver, top(3));
-        TextView desc = Ui.tv(this, "把手机变成只认专属客户端的局域网文件站。\n只走局域网，不出公网。", 12.5f, Ui.MUTED, Ui.SANS);
-        desc.setGravity(Gravity.CENTER);
-        desc.setLineSpacing(dp(3), 1f);
-        hero.addView(desc, top(12));
+        hc.addView(ver, top(2));
+        TextView desc = Ui.tv(this, "把手机变成只认专属客户端的局域网文件站。\n只走局域网，不出公网。", 12, Ui.MUTED, Ui.SANS);
+        desc.setLineSpacing(dp(2), 1f);
+        hc.addView(desc, top(8));
+        hero.addView(hc, new LinearLayout.LayoutParams(0, WC, 1f));
         box.addView(hero);
 
-        LinearLayout list = colBox();
-        list.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
-        View rowProto = aboutRow(IconView.LINK, "协议", "Leyline v2");
-        rowProto.setOnClickListener(v -> openSubPage("协议", "LEYLINE · PROTOCOL",
-                detailCard("Leyline v2\n\n三步握手：ping → handshake → auth。\n认证后拿到 7 天会话，下载链接一次性签发。\n口令与设备名都能由服务端配置。")));
-        list.addView(rowProto);
-        list.addView(aboutDivider());
-        View rowPort = aboutRow(IconView.NODE, "端口", String.valueOf(ServerService.port()));
-        rowPort.setOnClickListener(v -> openSubPage("端口", "LISTEN PORT",
-                detailCard("HTTP 服务监听 " + ServerService.port() + "。\n\n只在局域网内可达，不映射公网。端口改在服务端脚本里。")));
-        list.addView(rowPort);
-        aboutNodes = Ui.tv(this, "0 个", 11.5f, Ui.MUTED, Ui.MONO);
-        View rowKnow = aboutRowValue(IconView.SCAN, "已知节点", aboutNodes);
-        rowKnow.setOnClickListener(v -> openSubPage("已知节点", "DISCOVERED", detailCard(knownNodesText())));
-        list.addView(rowKnow);
+        // 第一张卡：最常用的管理入口
+        LinearLayout card1 = colBox();
+        card1.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
+        View rowTransfer = aboutRow(IconView.REFRESH, "传输管理", "下载与上传任务");
+        rowTransfer.setOnClickListener(v -> showDownloadsPage());
+        card1.addView(rowTransfer);
+        card1.addView(aboutDivider());
+        View rowPerm = aboutRow(IconView.LOCK, "权限", "查看");
+        rowPerm.setOnClickListener(v -> showPermissionsPage());
+        card1.addView(rowPerm);
+        box.addView(card1, top(18));
+
+        // 第二张卡：系统信息
+        LinearLayout card2 = colBox();
+        card2.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
         View rowRoot = aboutRow(IconView.HOME, "存储根目录", "/sdcard");
         rowRoot.setOnClickListener(v -> openSubPage("存储根目录", "ROOT PATH",
                 detailCard("对外暴露的根目录是 /sdcard。\n\n文件站只能在本机这一层下面活动，不会越界。")));
-        list.addView(rowRoot);
-        list.addView(aboutDivider());
-        list.addView(drawerItem(IconView.REFRESH, "下载管理", "查看并打开 App 下载的文件", this::showDownloadsPage, false));
-        list.addView(aboutDivider());
-        aboutPerm = Ui.tv(this, "未授予", 11.5f, Ui.GOLD, Ui.MONO);
-        View rowPerm = aboutRowValue(IconView.LOCK, "存储权限", aboutPerm);
-        rowPerm.setOnClickListener(v -> openSubPage("存储权限", "ALL FILES ACCESS",
-                detailCard(hasAllFiles() ? "已授予「所有文件访问权限」，文件站可以读取 /sdcard 下的内容。" : "还没授予「所有文件访问权限」。\n\n去系统设置 → 应用 → 地脉直连 → 权限，打开文件管理相关开关，回来后重新进这个页面确认。")));
-        list.addView(rowPerm);
-        list.addView(aboutDivider());
+        card2.addView(rowRoot);
+        card2.addView(aboutDivider());
         View rowRepo = aboutRow(IconView.INFO, "开源仓库", "github/ku-134/leyline");
         rowRepo.setOnClickListener(v -> {
             try {
@@ -1015,16 +1304,108 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "没有可以打开网页的应用", Toast.LENGTH_SHORT).show();
             }
         });
-        list.addView(rowRepo);
-        box.addView(list, top(22));
+        card2.addView(rowRepo);
+        box.addView(card2, top(14));
 
         TextView foot = Ui.tv(this, "世界树之下，所有相遇都算数。", 10.5f, Ui.DIM, Ui.SANS);
-        foot.setGravity(Gravity.CENTER);
-        foot.setPadding(0, dp(26), 0, dp(10));
+        foot.setGravity(Gravity.START);
+        foot.setPadding(dp(4), dp(24), 0, dp(10));
         box.addView(foot);
 
         sc.addView(centeredWrap(box), new FrameLayout.LayoutParams(MP, WC));
         return sc;
+    }
+
+    /** 权限页：进入时只探测一次，点一行跳到对应系统设置。 */
+    private void showPermissionsPage() {
+        boolean all = hasAllFiles();
+        boolean noti = notificationsEnabled();
+        boolean bat = ignoringBatteryOpt();
+        TextView hint = Ui.tv(this, "进入本页时各探测一次。点一行会跳到对应的系统设置。", 11, Ui.DIM, Ui.SANS);
+        hint.setLineSpacing(dp(3), 1f);
+        LinearLayout list = colBox();
+        list.setBackground(Ui.round(this, Ui.SURF, dp(16), Ui.LINE, dp(1)));
+        list.addView(permRow(IconView.LOCK, "所有文件访问权限", all ? "已授予" : "未授予", all,
+                this::openAllFilesSettings));
+        list.addView(aboutDivider());
+        list.addView(permRow(IconView.INFO, "通知权限", noti ? "已允许" : "未允许", noti,
+                this::openNotificationSettings));
+        list.addView(aboutDivider());
+        list.addView(permRow(IconView.REFRESH, "电池优化", bat ? "已豁免" : "受限", bat,
+                this::openBatterySettings));
+        LinearLayout box = colBox();
+        box.addView(hint);
+        box.addView(list, top(12));
+        openSubPage("权限", "PERMISSIONS", box);
+    }
+
+    private View permRow(int icon, String name, String status, boolean ok, final Runnable r) {
+        LinearLayout row = rowBox();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.addView(iconSquare(icon, 30, Ui.JADE));
+        TextView k = Ui.tv(this, name, 13, Ui.TEXT, Ui.MED);
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0, WC, 1f);
+        klp.leftMargin = dp(11);
+        row.addView(k, klp);
+        row.addView(Ui.tv(this, status, 11.5f, ok ? Ui.JADE : Ui.GOLD, Ui.MONO));
+        row.addView(new IconView(this, IconView.CHEV, Ui.DIM),
+                new LinearLayout.LayoutParams(dp(14), dp(14)));
+        row.setOnClickListener(v -> r.run());
+        press(row);
+        return row;
+    }
+
+    private boolean notificationsEnabled() {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            return nm == null || nm.areNotificationsEnabled();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private boolean ignoringBatteryOpt() {
+        try {
+            if (Build.VERSION.SDK_INT < 23) return true;
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void openNotificationSettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+            } else {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+            }
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e2) {
+                Toast.makeText(this, "这台机器没有这个设置页", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void openBatterySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e2) {
+                Toast.makeText(this, "这台机器没有这个设置页", Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     private View aboutRow(int icon, String key, String value) {
@@ -1074,8 +1455,8 @@ public class MainActivity extends Activity {
 
         tabRow = rowBox();
 
-        String[] names = {"主页", "节点", "日志", "我的"};
-        int[] icons = {IconView.HOME, IconView.NODE, IconView.LOG, IconView.USER};
+        String[] names = {"主页", "节点", "日志", "关于"};
+        int[] icons = {IconView.HOME, IconView.NODE, IconView.LOG, IconView.INFO};
 
         for (int i = 0; i < 4; i++) {
             Tab tab = new Tab();
@@ -1549,12 +1930,8 @@ public class MainActivity extends Activity {
         if (statA != null) statA.setText(n);
         if (homeCount != null) homeCount.setText(n + " 个");
         if (nodesCount != null) nodesCount.setText(n + " 个");
-        if (aboutNodes != null) aboutNodes.setText(n + " 个");
-        if (aboutPerm != null) {
-            boolean has = hasAllFiles();
-            aboutPerm.setText(has ? "已授予" : "未授予");
-            aboutPerm.setTextColor(has ? Ui.JADE : Ui.GOLD);
-        }
+        if (logNodes != null) logNodes.setText(n + " 个");
+        if (logPort != null) logPort.setText(String.valueOf(ServerService.port()));
         if (scanSub != null) {
             scanSub.setText(scanning
                     ? "已探测 " + probedCount + " 个地址 · 找到 " + nodes.size() + " 个节点"
@@ -1664,8 +2041,189 @@ public class MainActivity extends Activity {
             }
         }
         if (localCount != null) localCount.setText(String.valueOf(ln));
+        renderBound();
         updateNodeHero();
         updateHome();
+    }
+
+    // ---------------- 绑定设备 ----------------
+
+    private String deviceTitle(java.util.List<Node> g) {
+        for (Node n : g) {
+            if (n.remark != null && !n.remark.isEmpty()) return n.remark;
+        }
+        Node f = g.get(0);
+        if (f.name != null && !f.name.isEmpty()) return f.name;
+        return "未命名设备";
+    }
+
+    private boolean groupBound(java.util.List<Node> g) {
+        for (Node n : g) if (n.bound) return true;
+        return false;
+    }
+
+    private boolean groupActive(java.util.List<Node> g) {
+        for (Node n : g) if (n.url.equals(base) && connState == ST_CONNECTED) return true;
+        return false;
+    }
+
+    private boolean groupOnline(java.util.List<Node> g) {
+        for (Node n : g) if (n.latency >= 0 || n.url.equals(base)) return true;
+        return false;
+    }
+
+    private java.util.LinkedHashMap<String, java.util.List<Node>> boundGroups() {
+        java.util.LinkedHashMap<String, java.util.List<Node>> gs = new java.util.LinkedHashMap<>();
+        for (Node n : nodes) {
+            if (!n.bound) continue;
+            String key = (n.device == null || n.device.isEmpty()) ? "h:" + n.host : n.device;
+            java.util.List<Node> g = gs.get(key);
+            if (g == null) {
+                g = new java.util.ArrayList<>();
+                gs.put(key, g);
+            }
+            g.add(n);
+        }
+        return gs;
+    }
+
+    private void renderBound() {
+        if (homeBoundList == null) return;
+        homeBoundList.removeAllViews();
+        java.util.LinkedHashMap<String, java.util.List<Node>> gs = boundGroups();
+        if (gs.isEmpty()) {
+            TextView e = Ui.tv(this, "还没有绑定设备。长按设备卡，或在设备里点「绑定这台设备」。",
+                    11, Ui.DIM, Ui.SANS);
+            e.setLineSpacing(dp(3), 1f);
+            homeBoundList.addView(e);
+            if (homeBoundCount != null) homeBoundCount.setText("0 台");
+            return;
+        }
+        for (java.util.Map.Entry<String, java.util.List<Node>> en : gs.entrySet()) {
+            homeBoundList.addView(boundCard(en.getValue()), top(8));
+        }
+        if (homeBoundCount != null) homeBoundCount.setText(gs.size() + " 台");
+    }
+
+    private View boundCard(final java.util.List<Node> g) {
+        Node first = g.get(0);
+        boolean online = groupOnline(g);
+        boolean active = groupActive(g);
+        LinearLayout card = rowBox();
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(13), dp(11), dp(11), dp(11));
+        card.setBackground(Ui.round(this, active ? 0xFF12251D : Ui.SURF, dp(15),
+                active ? 0x663BE0A0 : (online ? Ui.LINE_STRONG : Ui.LINE), dp(1)));
+        card.addView(iconSquare(IconView.LOCK, 36, online ? Ui.JADE : Ui.DIM));
+
+        LinearLayout col = colBox();
+        TextView name = Ui.tv(this, deviceTitle(g), 14.5f, Ui.TEXT, Ui.BOLD);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(name);
+        StringBuilder meta = new StringBuilder();
+        meta.append("ID ").append(shortDevice(first.device));
+        meta.append(online ? " · 在线" : " · 离线");
+        if (active) meta.append(" · 已连接");
+        else if (first.latency >= 0) meta.append(" · ").append(first.latency).append("ms");
+        if (first.version != null && !first.version.isEmpty()) meta.append(" · v").append(first.version);
+        TextView sub = Ui.tv(this, meta.toString(), 10.5f, active ? Ui.JADE : Ui.MUTED, Ui.MONO);
+        sub.setPadding(0, dp(2), 0, 0);
+        col.addView(sub);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WC, 1f);
+        clp.leftMargin = dp(11);
+        card.addView(col, clp);
+
+        TextView more = Ui.tv(this, "⋯", 21, Ui.MUTED, Ui.MED);
+        more.setGravity(Gravity.CENTER);
+        more.setPadding(dp(10), dp(2), dp(4), dp(2));
+        more.setOnClickListener(v -> showBoundMenu(g));
+        card.addView(more, new LinearLayout.LayoutParams(WC, WC));
+
+        card.setOnClickListener(v -> showChannels(deviceTitle(g), g));
+        card.setOnLongClickListener(v -> {
+            showBoundMenu(g);
+            return true;
+        });
+        press(card);
+        return card;
+    }
+
+    private void showBoundMenu(final java.util.List<Node> g) {
+        if (g == null || g.isEmpty()) return;
+        Node f = g.get(0);
+        LinearLayout card = openOverlay(deviceTitle(g));
+        if (card == null) return;
+        TextView idLine = Ui.tv(this, "设备标识 " + shortDevice(f.device)
+                + "\n标识不会随 IP 改变，认的就是它。", 10.5f, Ui.DIM, Ui.SANS);
+        idLine.setLineSpacing(dp(3), 1f);
+        addBody(card, idLine);
+
+        TextView rename = actionRow("修改备注");
+        rename.setOnClickListener(v -> {
+            hideOverlay();
+            showRemarkOverlay(g);
+        });
+        addBody(card, rename);
+
+        TextView unbind = actionRow("解除绑定");
+        unbind.setTextColor(Ui.DANGER);
+        unbind.setOnClickListener(v -> {
+            hideOverlay();
+            showDangerConfirmOverlay("解除绑定？",
+                    "只是忘掉这台设备的备注和绑定，不会动它上面的文件。", "解除绑定", () -> {
+                        for (Node n : g) {
+                            n.bound = false;
+                            n.remark = "";
+                        }
+                        saveNodes();
+                        renderNodes();
+                        log(2, "已解除绑定 " + shortDevice(f.device));
+                    });
+        });
+        addBody(card, unbind);
+
+        addActions(card, "取消", null, null);
+    }
+
+    private void showRemarkOverlay(final java.util.List<Node> g) {
+        LinearLayout card = openOverlay("设备备注");
+        if (card == null) return;
+        addBody(card, Ui.tv(this, "给自己留一句认得出它的话。", 12, Ui.MUTED, Ui.SANS));
+        final EditText et = inputBox("例如：书房里的旧手机", false, false);
+        et.setText(g.get(0).remark == null ? "" : g.get(0).remark);
+        addBody(card, et);
+        addActions(card, "取消", "保存", () -> {
+            String r = et.getText().toString().trim();
+            for (Node n : g) n.remark = r;
+            saveNodes();
+            renderNodes();
+            log(1, "设备备注已保存 · " + shortDevice(g.get(0).device));
+        });
+    }
+
+    private void showDangerConfirmOverlay(String title, String message, String okText, final Runnable onOk) {
+        LinearLayout card = openOverlay(title);
+        if (card == null) return;
+        TextView body = Ui.tv(this, message, 13, Ui.MUTED, Ui.SANS);
+        body.setLineSpacing(dp(4), 1f);
+        addBody(card, body);
+        LinearLayout row = rowBox();
+        row.setGravity(Gravity.END);
+        TextView c = Ui.tv(this, "取消", 14, Ui.MUTED, Ui.MED);
+        c.setPadding(dp(14), dp(12), dp(10), dp(8));
+        c.setOnClickListener(v -> hideOverlay());
+        row.addView(c);
+        TextView o = Ui.tv(this, okText, 14, Ui.DANGER, Ui.MED);
+        o.setPadding(dp(14), dp(12), dp(4), dp(8));
+        o.setOnClickListener(v -> {
+            hideOverlay();
+            if (onOk != null) onOk.run();
+        });
+        row.addView(o);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MP, WC);
+        p.topMargin = dp(8);
+        card.addView(row, p);
     }
 
     private View groupCard(final java.util.List<Node> g) {
@@ -1744,6 +2302,23 @@ public class MainActivity extends Activity {
             rlp.topMargin = dp(8);
             panel.addView(row, rlp);
         }
+        final boolean anyBound = groupBound(g);
+        TextView bindRow = actionRow(anyBound ? "管理绑定（备注 / 解除）" : "绑定这台设备");
+        if (!anyBound) bindRow.setTextColor(Ui.JADE);
+        bindRow.setOnClickListener(v -> {
+            if (anyBound) {
+                hideOverlay();
+                showBoundMenu(g);
+            } else {
+                for (Node n : g) n.bound = true;
+                saveNodes();
+                renderNodes();
+                hideOverlay();
+                log(1, "已绑定设备 " + shortDevice(g.get(0).device));
+                Toast.makeText(this, "已绑定，之后会常驻在主页", Toast.LENGTH_SHORT).show();
+            }
+        });
+        panel.addView(bindRow);
     }
 
     private int signalOf(Node n) {
@@ -1932,6 +2507,7 @@ public class MainActivity extends Activity {
     // ---------------- 弹层 ----------------
 
     private void hideOverlay() {
+        netNoticeShown = false;
         if (overlayLayer == null || overlayLayer.getVisibility() != View.VISIBLE) return;
         final FrameLayout layer = overlayLayer;
         final int seq = overlaySeq;
@@ -2176,7 +2752,8 @@ public class MainActivity extends Activity {
                 });
                 return;
             }
-            String body = "{\"challenge\":\"" + nonce + "\",\"pass\":\"" + jsonEscape(pass) + "\"}";
+            String body = "{\"challenge\":\"" + nonce + "\",\"pass\":\"" + jsonEscape(pass)
+                    + "\",\"device\":\"" + jsonEscape(deviceId()) + "\"}";
             String rs = http(target + "/api/auth", "POST", body, false);
             String s = jsonField(rs, "session");
             final int ms = (int) (System.currentTimeMillis() - t0);
@@ -2463,9 +3040,433 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "%.1fGB", b / 1024.0 / 1024 / 1024);
     }
 
+    // ---------------- 发现：mDNS / UDP 广播 / 网络变化 ----------------
+
+    private void registerNetWatch() {
+        try {
+            cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null || Build.VERSION.SDK_INT < 24) return;
+            lastNetDiscover = SystemClock.elapsedRealtime();
+            netCb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onNetworkChanged();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    onNetworkChanged();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    onNetworkChanged();
+                }
+
+                @Override
+                public void onUnavailable() {
+                    onNetworkChanged();
+                }
+            };
+            cm.registerDefaultNetworkCallback(netCb);
+        } catch (Exception e) {
+            log(2, "网络监听没挂上：" + e.getMessage());
+        }
+    }
+
+    /** 当前网络类型：0 断网 / 1 局域网可用（Wi-Fi、以太网）/ 2 蜂窝（地脉不可用）/ -1 读不到。 */
+    private int networkMode() {
+        try {
+            ConnectivityManager c = cm != null ? cm
+                    : (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (c == null) return -1;
+            Network active = c.getActiveNetwork();
+            NetworkCapabilities ac = active == null ? null : c.getNetworkCapabilities(active);
+            if (ac != null && (ac.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || ac.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) return 1;
+            boolean cell = ac != null && ac.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            // 没有互联网的纯局域网 Wi-Fi 可能不是默认网络，也要算可用
+            try {
+                for (Network n : c.getAllNetworks()) {
+                    NetworkCapabilities cap = c.getNetworkCapabilities(n);
+                    if (cap == null) continue;
+                    if (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return 1;
+                    if (cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) cell = true;
+                }
+            } catch (Exception ignored) {
+            }
+            if (cell) return 2;
+            return active == null ? 0 : 1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private void onNetworkChanged() {
+        ui.post(() -> {
+            myIpCache = null;
+            int mode = networkMode();
+            if (mode < 0) return;
+            if (mode != lastNetMode) {
+                handleNetworkState(mode);
+                return;
+            }
+            // 同一种网络里换了连接（比如换了一个 Wi-Fi）：也要重新找
+            if (mode == 1) {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastNetDiscover < 3000) return;
+                lastNetDiscover = now;
+                log(1, "网络变化 · 重新发现地脉");
+                if (ServerService.isRunning()) ServerService.onNetworkChanged();
+                if (!scanning) discover();
+                else {
+                    restartMdns();
+                    sendUdpProbe();
+                }
+            }
+        });
+    }
+
+    private void handleNetworkState() {
+        int m = networkMode();
+        if (m >= 0) handleNetworkState(m);
+    }
+
+    private void handleNetworkState(int mode) {
+        int old = lastNetMode;
+        lastNetMode = mode;
+        if (mode == 1) {
+            boolean back = old == 0 || old == 2;
+            log(1, back ? "网络回来了 · 重新发现地脉" : "局域网就绪 · 地脉在线");
+            if (netNoticeShown) {
+                netNoticeShown = false;
+                hideOverlay();
+            }
+            if (ServerService.isRunning()) ServerService.onNetworkChanged();
+            if (back) {
+                myIpCache = null;
+                lastNetDiscover = SystemClock.elapsedRealtime();
+                if (!scanning) discover();
+                else {
+                    restartMdns();
+                    sendUdpProbe();
+                }
+            }
+        } else if (mode == 2) {
+            log(2, "蜂窝网络：在茫茫地脉中迷失了！（不可用）");
+            handleNetworkUnavailable("在茫茫地脉中迷失了！",
+                    "蜂窝网络下地脉不可用。\n地脉只在局域网里流淌，连上 Wi‑Fi 再回来吧。", "蜂窝网络");
+        } else if (mode == 0) {
+            log(3, "网络丢失 · 踢掉全部会话并关闭所有连接");
+            handleNetworkUnavailable("网络丢失",
+                    "网络已经断开。\n所有会话都被踢下线，连接已全部关闭。等网络回来，我们再重新寻找地脉。",
+                    "网络丢失");
+        }
+    }
+
+    /** 断网或蜂窝：踢掉所有会话、关掉服务器连接、断开当前会话，然后弹窗提醒。 */
+    private void handleNetworkUnavailable(String title, String msg, String reason) {
+        scanning = false;
+        try {
+            stopMdnsDiscovery();
+        } catch (Exception ignored) {
+        }
+        if (ServerService.isRunning()) {
+            int n = ServerService.kickAll(reason);
+            log(2, "踢掉全部会话 " + n + " 个 · 关闭所有连接");
+        }
+        if (!base.isEmpty()) {
+            String old = hostOf(base);
+            base = "";
+            prefs().edit().remove("session").apply();
+            try {
+                CookieManager cmk = CookieManager.getInstance();
+                cmk.removeAllCookies(null);
+                cmk.flush();
+            } catch (Exception ignored) {
+            }
+            hideFiles();
+            if (statB != null) statB.setText("—");
+            if (statC != null) statC.setText("—");
+            uptimeBase = -1;
+            uptimeAt = 0;
+            setState(ST_OFF);
+            renderNodes();
+            log(2, "已断开 " + old + " · " + reason);
+        }
+        netNoticeShown = true;
+        showInfoOverlay(title, msg);
+    }
+
+    private void startMdnsDiscovery() {
+        if (nsdRunning) return;
+        try {
+            if (nsd == null) nsd = (NsdManager) getSystemService(NSD_SERVICE);
+            if (nsd == null) {
+                log(2, "系统没有 mDNS 服务，用 UDP 广播兜底");
+                return;
+            }
+            if (nsdListener == null) {
+                nsdListener = new NsdManager.DiscoveryListener() {
+                    @Override
+                    public void onDiscoveryStarted(String serviceType) {
+                        nsdRunning = true;
+                    }
+
+                    @Override
+                    public void onServiceFound(NsdServiceInfo info) {
+                        ui.post(() -> enqueueResolve(info));
+                    }
+
+                    @Override
+                    public void onServiceLost(NsdServiceInfo info) {
+                    }
+
+                    @Override
+                    public void onDiscoveryStopped(String serviceType) {
+                        nsdRunning = false;
+                    }
+
+                    @Override
+                    public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                        nsdRunning = false;
+                        ui.post(() -> log(2, "mDNS 监听启动失败（" + errorCode + "），用 UDP 兜底"));
+                    }
+
+                    @Override
+                    public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                        nsdRunning = false;
+                    }
+                };
+            }
+            nsdRunning = true;
+            nsd.discoverServices(MdnsBeacon.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, nsdListener);
+            log(1, "mDNS 监听已开启 · " + MdnsBeacon.SERVICE_TYPE);
+        } catch (Exception e) {
+            nsdRunning = false;
+            log(2, "mDNS 监听异常：" + e.getMessage());
+        }
+    }
+
+    private void stopMdnsDiscovery() {
+        if (nsd == null || nsdListener == null || !nsdRunning) return;
+        try {
+            nsd.stopServiceDiscovery(nsdListener);
+        } catch (Exception ignored) {
+        }
+        nsdRunning = false;
+        nsdQueue.clear();
+    }
+
+    private void restartMdns() {
+        stopMdnsDiscovery();
+        ui.postDelayed(this::startMdnsDiscovery, 350);
+    }
+
+    private void enqueueResolve(NsdServiceInfo info) {
+        if (info == null) return;
+        nsdQueue.add(info);
+        pumpResolve();
+    }
+
+    private void pumpResolve() {
+        if (nsdResolving || nsdQueue.isEmpty() || nsd == null) return;
+        final NsdServiceInfo info = nsdQueue.poll();
+        nsdResolving = true;
+        try {
+            nsd.resolveService(info, new NsdManager.ResolveListener() {
+                @Override
+                public void onResolveFailed(NsdServiceInfo si, int errorCode) {
+                    nsdResolving = false;
+                    ui.post(MainActivity.this::pumpResolve);
+                }
+
+                @Override
+                public void onServiceResolved(NsdServiceInfo si) {
+                    nsdResolving = false;
+                    ui.post(() -> {
+                        handleMdnsResolved(si);
+                        pumpResolve();
+                    });
+                }
+            });
+        } catch (Exception e) {
+            nsdResolving = false;
+        }
+    }
+
+    private void handleMdnsResolved(NsdServiceInfo si) {
+        try {
+            String dev = "";
+            String ver = "";
+            if (si.getAttributes() != null) {
+                byte[] d = si.getAttributes().get("device_id");
+                byte[] v = si.getAttributes().get("version");
+                if (d != null) dev = new String(d, StandardCharsets.UTF_8).trim();
+                if (v != null) ver = new String(v, StandardCharsets.UTF_8).trim();
+            }
+            if (dev.isEmpty()) {
+                log(2, "mDNS 广播里没有 device_id，不认");
+                return;
+            }
+            InetAddress ha = si.getHost();
+            if (ha == null) return;
+            String ip = ha.getHostAddress();
+            if (ip == null || ip.isEmpty()) return;
+            log(1, "mDNS 发现 " + shortDevice(dev) + " · " + ip + ":" + si.getPort()
+                    + (ver.isEmpty() ? "" : " · v" + ver));
+            ingestDiscovery(dev, ip, si.getPort(), ver, "mDNS");
+        } catch (Exception e) {
+            log(2, "mDNS 解析失败：" + e.getMessage());
+        }
+    }
+
+    private void sendUdpProbe() {
+        final String req = UdpBeacon.request(deviceId());
+        pool.execute(() -> {
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket();
+                sock.setBroadcast(true);
+                sock.setSoTimeout(400);
+                List<InetAddress> dst = new ArrayList<>();
+                dst.add(InetAddress.getByName("255.255.255.255"));
+                dst.add(InetAddress.getByName("127.0.0.1"));
+                String ip = wifiIp();
+                if (ip != null && ip.lastIndexOf('.') > 0) {
+                    dst.add(InetAddress.getByName(ip.substring(0, ip.lastIndexOf('.') + 1) + "255"));
+                }
+                byte[] data = req.getBytes(StandardCharsets.UTF_8);
+                for (InetAddress a : dst) {
+                    for (int i = 0; i < UdpBeacon.PORT_TRIES; i++) {
+                        try {
+                            sock.send(new DatagramPacket(data, data.length, a, UdpBeacon.PORT_BASE + i));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                long end = System.currentTimeMillis() + 2200;
+                byte[] buf = new byte[512];
+                while (System.currentTimeMillis() < end) {
+                    try {
+                        DatagramPacket r = new DatagramPacket(buf, buf.length);
+                        sock.receive(r);
+                        String s = new String(r.getData(), r.getOffset(), r.getLength(),
+                                StandardCharsets.UTF_8).trim();
+                        if (!s.startsWith(UdpBeacon.RESP_HEAD)) continue;
+                        final String msg = s;
+                        final String from = r.getAddress().getHostAddress();
+                        ui.post(() -> handleUdpResp(msg, from));
+                    } catch (java.net.SocketTimeoutException te) {
+                        // 没回音就继续等到时间
+                    }
+                }
+            } catch (Exception e) {
+                ui.post(() -> log(2, "UDP 广播失败：" + e.getMessage()));
+            } finally {
+                if (sock != null) sock.close();
+            }
+        });
+    }
+
+    private void handleUdpResp(String msg, String fromIp) {
+        String dev = "";
+        String ver = "";
+        int port = 0;
+        for (String part : msg.split("\\|")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String k = part.substring(0, eq);
+            String v = part.substring(eq + 1);
+            if ("device_id".equals(k)) dev = v;
+            else if ("version".equals(k)) ver = v;
+            else if ("port".equals(k)) {
+                try {
+                    port = Integer.parseInt(v);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (dev.isEmpty() || port <= 0) return;
+        log(1, "UDP 广播听到 " + shortDevice(dev) + " · " + fromIp + ":" + port
+                + (ver.isEmpty() ? "" : " · v" + ver));
+        ingestDiscovery(dev, fromIp, port, ver, "UDP");
+    }
+
+    private String shortDevice(String id) {
+        if (id == null || id.isEmpty()) return "--";
+        return id.length() <= 8 ? id : id.substring(0, 8);
+    }
+
+    /** 发现了一条公告：按 device_id 认人，不按 IP。IP 变了就把旧地址改过来。 */
+    private void ingestDiscovery(String dev, String host, int port, String ver, String src) {
+        if (dev == null || dev.isEmpty() || host == null || host.isEmpty() || port <= 0) return;
+        String u = normalize("http://" + host + ":" + port);
+        probed.remove(u);
+        Node same = null;
+        for (Node n : nodes) {
+            if (dev.equals(n.device) && n.port == port) {
+                same = n;
+                break;
+            }
+        }
+        if (same == null) {
+            for (Node n : nodes) {
+                if (dev.equals(n.device) && "java".equals(n.engine)) {
+                    same = n;
+                    break;
+                }
+            }
+        }
+        if (same == null) {
+            Node exist = findNode(u);
+            if (exist != null) {
+                same = exist;
+                if (same.device == null || same.device.isEmpty()) same.device = dev;
+            } else {
+                Node nn = new Node(u);
+                nn.device = dev;
+                nn.version = ver == null ? "" : ver;
+                nn.local = isLocal(host);
+                nodes.add(nn);
+                saveNodes();
+                renderNodes();
+                log(1, src + " 新设备 " + shortDevice(dev) + " · " + host + ":" + port);
+                probe(u);
+                return;
+            }
+        }
+        boolean moved = !u.equals(same.url);
+        if (moved) {
+            String oldUrl = same.url;
+            log(1, src + " · device " + shortDevice(dev) + " 的地址变了 "
+                    + hostOf(oldUrl) + ":" + portOfUrl(oldUrl) + " → " + host + ":" + port);
+            same.url = u;
+            same.host = host;
+            same.port = port;
+            if (oldUrl.equals(base)) {
+                base = u;
+                prefs().edit().putString("last_base", u).apply();
+                log(1, "device_id 没变 · 用已有会话重新握手恢复连接");
+                tryAutoLogin(u, sess());
+            }
+            saveNodes();
+            renderNodes();
+        }
+        if (ver != null && !ver.isEmpty()) same.version = ver;
+        probe(u);
+    }
+
     // ---------------- 发现 ----------------
 
     private void discover() {
+        int nm = networkMode();
+        if (nm == 0 || nm == 2) {
+            if (nm != lastNetMode) handleNetworkState(nm);
+            else log(2, nm == 2 ? "蜂窝网络不可用：在茫茫地脉中迷失了！" : "网络丢失，暂时不能寻找地脉");
+            return;
+        }
         if (scanning) return;
         scanning = true;
         probed.clear();
@@ -2475,7 +3476,9 @@ public class MainActivity extends Activity {
         updateDrawer();
         updateStage();
         updateHome();
-        log(1, "开始扫描本机与局域网");
+        log(1, "开始寻找地脉：mDNS 主通道 + UDP 广播兜底");
+        startMdnsDiscovery();
+        sendUdpProbe();
 
         Set<String> hosts = new LinkedHashSet<>();
         hosts.add("127.0.0.1");
@@ -2490,7 +3493,7 @@ public class MainActivity extends Activity {
                 probe("http://" + h + ":" + p);
             }
         }
-        ui.postDelayed(this::scanSubnets, 1500);
+        ui.postDelayed(this::scanSubnets, 4500);
         ui.postDelayed(() -> {
             scanning = false;
             java.util.Iterator<Node> it2 = nodes.iterator();
@@ -2502,7 +3505,8 @@ public class MainActivity extends Activity {
             renderNodes();
             if (base.isEmpty()) setState(ST_OFF);
             log(nodes.isEmpty() ? 2 : 1,
-                    nodes.isEmpty() ? "没有找到节点，检查一下守护进程" : "扫描完成，共 " + nodes.size() + " 个节点");
+                    nodes.isEmpty() ? "mDNS / UDP / 网段都没找到节点，检查一下守护进程"
+                            : "扫描完成，共 " + nodes.size() + " 个节点");
             updateHome();
             updateStage();
             updateDrawer();
@@ -2521,6 +3525,7 @@ public class MainActivity extends Activity {
                 final String dev = jsonField(r, "device");
                 final String nm = jsonField(r, "name");
                 final String en = jsonField(r, "engine");
+                final String ver = jsonField(r, "version");
                 ui.post(() -> {
                     Node n = findNode(u);
                     boolean added = false;
@@ -2554,6 +3559,7 @@ public class MainActivity extends Activity {
                         if (dev != null && !dev.isEmpty()) n.device = dev;
                         if (nm != null && !nm.isEmpty()) n.name = nm;
                         if (en != null && !en.isEmpty()) n.engine = en;
+                        if (ver != null && !ver.isEmpty()) n.version = ver;
                         n.latency = ms;
                         n.local = isLocal(n.host);
                     }
@@ -2753,13 +3759,32 @@ public class MainActivity extends Activity {
                     r.setDescription("来自地脉直连");
                     r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                     r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
-                    ((DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE)).enqueue(r);
+                    long dmId = ((DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE)).enqueue(r);
+                    // 记下远端路径与来源节点，传输管理里能看清这文件是哪来的
+                    saveDlMeta(dmId, remotePathOf(url), hostOf(url));
                     Toast.makeText(MainActivity.this, "开始下载：" + name, Toast.LENGTH_SHORT).show();
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this, "下载失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
                 }
             }
         });
+    }
+
+    /** 从下载直链里取出远端相对路径：/dl/<票据>/<文件名>?p=<路径> */
+    private String remotePathOf(String url) {
+        if (url == null) return "—";
+        int q = url.indexOf("?p=");
+        if (q >= 0) {
+            String p = url.substring(q + 3);
+            int amp = p.indexOf('&');
+            if (amp >= 0) p = p.substring(0, amp);
+            try {
+                return java.net.URLDecoder.decode(p, "UTF-8");
+            } catch (Exception ignored) {
+                return p;
+            }
+        }
+        return "—";
     }
 
     private void fileBack() {
@@ -2784,7 +3809,7 @@ public class MainActivity extends Activity {
     private void showFileMore() {
         LinearLayout card = openOverlay("文件站");
         if (card == null) return;
-        card.addView(drawerItem(IconView.LINK, "下载管理", "查看并打开 App 下载的文件", () -> {
+        card.addView(drawerItem(IconView.LINK, "传输管理", "查看下载与上传任务", () -> {
             hideOverlay();
             showDownloadsPage();
         }, false));
@@ -2815,17 +3840,38 @@ public class MainActivity extends Activity {
     }
     private void showDownloadsPage() {
         if (downloadsPage == null) buildDownloadsPage();
-        renderDownloads();
+        renderTransfers();
         downloadsPage.bringToFront();
         slideIn(downloadsPage);
         hideTabBar();
+        startTransferPolling();
     }
     private void hideDownloadsPage() {
+        stopTransferPolling();
         slideOut(downloadsPage, null);
         boolean busy = subVisible()
                 || (filesPage != null && filesPage.getVisibility() == View.VISIBLE);
         if (!busy) showTabBar();
     }
+    private void startTransferPolling() {
+        if (transferPolling) return;
+        transferPolling = true;
+        ui.postDelayed(transferTick, 700);
+    }
+    private void stopTransferPolling() {
+        transferPolling = false;
+        ui.removeCallbacks(transferTick);
+    }
+    private final Runnable transferTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!transferPolling) return;
+            if (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE) {
+                renderTransfers();
+            }
+            ui.postDelayed(this, 700);
+        }
+    };
     private void buildDownloadsPage() {
         downloadsPage = new FrameLayout(this);
         downloadsPage.setElevation(dp(30));
@@ -2838,15 +3884,32 @@ public class MainActivity extends Activity {
         bar.setPadding(dp(14), dp(8), dp(14), dp(8));
         bar.addView(iconButton(IconView.BACK, this::hideDownloadsPage),
                 new LinearLayout.LayoutParams(dp(38), dp(38)));
-        TextView t = Ui.tv(this, "下载管理", 14, Ui.TEXT, Ui.BOLD);
+        TextView t = Ui.tv(this, "传输管理", 14, Ui.TEXT, Ui.BOLD);
         t.setPadding(dp(10), 0, 0, 0);
         bar.addView(t, new LinearLayout.LayoutParams(0, WC, 1f));
-        bar.addView(iconButton(IconView.REFRESH, this::renderDownloads),
+        bar.addView(iconButton(IconView.REFRESH, this::renderTransfers),
                 new LinearLayout.LayoutParams(dp(38), dp(38)));
         col.addView(bar);
         View dline2 = new View(this);
         dline2.setBackgroundColor(Ui.LINE);
         col.addView(dline2, new LinearLayout.LayoutParams(MP, dp(1)));
+
+        // 筛选 chips
+        transferChipScroll = new HorizontalScrollView(this);
+        transferChipScroll.setHorizontalScrollBarEnabled(false);
+        transferChips = rowBox();
+        transferChips.setPadding(dp(12), dp(10), dp(12), dp(2));
+        transferChipScroll.addView(transferChips, new LinearLayout.LayoutParams(MP, WC));
+        col.addView(transferChipScroll, new LinearLayout.LayoutParams(MP, WC));
+
+        transferStat = Ui.tv(this, "", 11, Ui.MUTED, Ui.MONO);
+        transferStat.setPadding(dp(16), dp(4), dp(16), dp(8));
+        col.addView(transferStat);
+
+        View dline3 = new View(this);
+        dline3.setBackgroundColor(Ui.LINE);
+        col.addView(dline3, new LinearLayout.LayoutParams(MP, dp(1)));
+
         ScrollView sc = new ScrollView(this);
         downloadsList = colBox();
         downloadsList.setPadding(dp(12), dp(6), dp(12), dp(24));
@@ -2856,39 +3919,434 @@ public class MainActivity extends Activity {
         root.addView(downloadsPage, new FrameLayout.LayoutParams(MP, MP));
         downloadsPage.setVisibility(View.GONE);
     }
-    private void renderDownloads() {
+
+    // ---------------- 传输管理 ----------------
+
+    private void buildTransferChips() {
+        if (transferChips == null) return;
+        transferChips.removeAllViews();
+        String[] labels = {"全部", "下载", "上传", "进行中", "已完成", "失败"};
+        for (int i = 0; i < labels.length; i++) {
+            final int v = i;
+            TextView c = Ui.tv(this, labels[i], 11.5f,
+                    transferFilter == i ? Ui.JADE : Ui.MUTED,
+                    transferFilter == i ? Ui.MED : Ui.SANS);
+            c.setPadding(dp(12), dp(6), dp(12), dp(6));
+            c.setBackground(Ui.round(this, transferFilter == i ? Ui.JADE_DIM : Ui.SURF, dp(99),
+                    transferFilter == i ? Ui.LINE_STRONG : Ui.LINE, dp(1)));
+            c.setOnClickListener(vv -> {
+                transferFilter = v;
+                renderTransfers();
+            });
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(WC, WC);
+            p.rightMargin = dp(7);
+            transferChips.addView(c, p);
+        }
+    }
+
+    private void renderTransfers() {
         if (downloadsList == null) return;
+        buildTransferChips();
         downloadsList.removeAllViews();
+
+        // 下载任务
         final DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-        int count = 0;
+        List<Object[]> dls = new ArrayList<>();
         try {
             Cursor c = dm.query(new DownloadManager.Query().setFilterByStatus(
                     DownloadManager.STATUS_RUNNING | DownloadManager.STATUS_PENDING | DownloadManager.STATUS_PAUSED
                             | DownloadManager.STATUS_SUCCESSFUL | DownloadManager.STATUS_FAILED));
             while (c != null && c.moveToNext()) {
-                final long id = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID));
+                long id = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID));
                 String nm = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE));
                 int st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
                 long done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
                 long total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
-                String state = st == DownloadManager.STATUS_SUCCESSFUL ? "已完成"
-                        : st == DownloadManager.STATUS_RUNNING ? "下载中 " + fmtSize(done) + " / " + fmtSize(total)
-                        : st == DownloadManager.STATUS_FAILED ? "失败" : "等待中";
-                downloadsList.addView(drawerItem(IconView.LINK, nm == null ? "文件" : nm, state,
-                        () -> openDownloaded(dm, id, st), false));
-                count++;
+                dls.add(new Object[]{id, nm, st, done, total});
             }
             if (c != null) c.close();
         } catch (Exception ignored) {
         }
-        if (count == 0) {
-            TextView e = Ui.tv(this, "还没有下载过文件。", 12, Ui.DIM, Ui.SANS);
+
+        // 上传任务
+        loadUploads();
+
+        int dlShown = 0, upShown = 0, running = 0, done = 0, failed = 0;
+        for (Object[] d : dls) {
+            int st = (Integer) d[2];
+            if (st == DownloadManager.STATUS_RUNNING || st == DownloadManager.STATUS_PENDING
+                    || st == DownloadManager.STATUS_PAUSED) running++;
+            else if (st == DownloadManager.STATUS_SUCCESSFUL) done++;
+            else failed++;
+        }
+        for (UploadTask t : uploadTasks) {
+            if ("running".equals(t.state)) running++;
+            else if ("done".equals(t.state)) done++;
+            else failed++;
+        }
+
+        if (transferStat != null) {
+            transferStat.setText("下载 " + dls.size() + " · 上传 " + uploadTasks.size()
+                    + " · 进行中 " + running + " · 已完成 " + done + " · 失败 " + failed);
+        }
+
+        boolean any = false;
+        for (Object[] d : dls) {
+            long id = (Long) d[0];
+            String nm = (String) d[1];
+            int st = (Integer) d[2];
+            long doneB = (Long) d[3];
+            long totalB = (Long) d[4];
+            if (!matchFilter(true, st)) continue;
+            any = true;
+            downloadsList.addView(transferDownloadCard(dm, id, nm, st, doneB, totalB));
+        }
+        for (UploadTask t : uploadTasks) {
+            if (!matchUploadFilter(t.state)) continue;
+            any = true;
+            downloadsList.addView(transferUploadCard(t));
+        }
+
+        if (!any) {
+            TextView e = Ui.tv(this, "这里还没有传输记录。\n在文件站里下载或上传的文件，都会出现在这里。",
+                    12, Ui.DIM, Ui.SANS);
             e.setPadding(dp(10), dp(26), dp(10), dp(26));
             downloadsList.addView(e);
         }
     }
+
+    /** 上传任务筛选：state 是 running / done / failed。 */
+    private boolean matchUploadFilter(String state) {
+        switch (transferFilter) {
+            case 0:
+                return true;
+            case 1:
+                return false;
+            case 2:
+                return true;
+            case 3:
+                return "running".equals(state);
+            case 4:
+                return "done".equals(state);
+            case 5:
+                return "failed".equals(state);
+            default:
+                return true;
+        }
+    }
+
+    /** 筛选判定。st：下载用 DownloadManager 状态。 */
+    private boolean matchFilter(boolean isDownload, int st) {
+        switch (transferFilter) {
+            case 0:
+                return true;
+            case 1:
+                return isDownload;
+            case 2:
+                return !isDownload;
+            case 3:
+                if (isDownload) {
+                    return st == DownloadManager.STATUS_RUNNING || st == DownloadManager.STATUS_PENDING
+                            || st == DownloadManager.STATUS_PAUSED;
+                }
+                return "running".equals(stateName(st));
+            case 4:
+                if (isDownload) return st == DownloadManager.STATUS_SUCCESSFUL;
+                return "done".equals(stateName(st));
+            case 5:
+                if (isDownload) return st == DownloadManager.STATUS_FAILED;
+                return "failed".equals(stateName(st));
+            default:
+                return true;
+        }
+    }
+
+    private String stateName(int st) {
+        if (st == DownloadManager.STATUS_SUCCESSFUL) return "done";
+        if (st == DownloadManager.STATUS_FAILED) return "failed";
+        return "running";
+    }
+
+    private View transferDownloadCard(final DownloadManager dm, final long id, String name,
+                                      int st, long done, long total) {
+        LinearLayout card = colBox();
+        card.setPadding(dp(13), dp(11), dp(13), dp(11));
+        card.setBackground(Ui.round(this, Ui.SURF, dp(13), Ui.LINE, dp(1)));
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(MP, WC);
+        cp.bottomMargin = dp(9);
+        card.setLayoutParams(cp);
+
+        LinearLayout row = rowBox();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(iconSquare(IconView.LINK, 30, Ui.JADE),
+                new LinearLayout.LayoutParams(dp(30), dp(30)));
+        LinearLayout col = colBox();
+        TextView title = Ui.tv(this, name == null || name.isEmpty() ? "文件" : name, 13, Ui.TEXT, Ui.MED);
+        col.addView(title);
+        String sub;
+        if (st == DownloadManager.STATUS_SUCCESSFUL) sub = "已完成 · " + fmtSize(total);
+        else if (st == DownloadManager.STATUS_FAILED) sub = "失败";
+        else sub = "下载中 · " + fmtSize(done) + " / " + fmtSize(total);
+        TextView s = Ui.tv(this, sub, 10.5f,
+                st == DownloadManager.STATUS_FAILED ? Ui.DANGER : Ui.DIM, Ui.SANS);
+        s.setPadding(0, dp(2), 0, 0);
+        col.addView(s);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WC, 1f);
+        clp.leftMargin = dp(10);
+        row.addView(col, clp);
+        card.addView(row);
+
+        if (st != DownloadManager.STATUS_SUCCESSFUL && st != DownloadManager.STATUS_FAILED && total > 0) {
+            card.addView(transferProgress(done, total));
+        }
+        card.setOnClickListener(v -> showDownloadMenu(dm, id, name, st, done, total));
+        return card;
+    }
+
+    private View transferUploadCard(final UploadTask t) {
+        LinearLayout card = colBox();
+        card.setPadding(dp(13), dp(11), dp(13), dp(11));
+        card.setBackground(Ui.round(this, Ui.SURF, dp(13), Ui.LINE, dp(1)));
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(MP, WC);
+        cp.bottomMargin = dp(9);
+        card.setLayoutParams(cp);
+
+        LinearLayout row = rowBox();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(iconSquare(IconView.UPLOAD, 30, Ui.JADE),
+                new LinearLayout.LayoutParams(dp(30), dp(30)));
+        LinearLayout col = colBox();
+        col.addView(Ui.tv(this, t.name == null || t.name.isEmpty() ? "文件" : t.name, 13, Ui.TEXT, Ui.MED));
+        String sub;
+        if ("done".equals(t.state)) sub = "已完成 · 上传到 " + t.dir;
+        else if ("failed".equals(t.state)) sub = "失败 · 上传到 " + t.dir
+                + (t.error.isEmpty() ? "" : "（" + t.error + "）");
+        else sub = "上传中 · " + fmtSize(t.sent) + " / " + fmtSize(t.total);
+        TextView s = Ui.tv(this, sub, 10.5f,
+                "failed".equals(t.state) ? Ui.DANGER : Ui.DIM, Ui.SANS);
+        s.setPadding(0, dp(2), 0, 0);
+        col.addView(s);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WC, 1f);
+        clp.leftMargin = dp(10);
+        row.addView(col, clp);
+        card.addView(row);
+
+        if ("running".equals(t.state) && t.total > 0) {
+            card.addView(transferProgress(t.sent, t.total));
+        }
+        card.setOnClickListener(v -> showUploadMenu(t));
+        return card;
+    }
+
+    private View transferProgress(long done, long total) {
+        LinearLayout box = colBox();
+        box.setPadding(0, dp(9), 0, 0);
+        View bar = new View(this);
+        bar.setBackground(Ui.round(this, Ui.JADE_DIM, dp(99), 0, 0));
+        int pct = total > 0 ? (int) Math.min(100, done * 100 / total) : 0;
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(MP, dp(4));
+        box.addView(bar, bp);
+        bar.post(() -> {
+            View parent = (View) bar.getParent();
+            if (parent == null) return;
+            int w = Math.max(dp(4), parent.getWidth() * pct / 100);
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) bar.getLayoutParams();
+            lp.width = w;
+            bar.setLayoutParams(lp);
+        });
+        TextView p = Ui.tv(this, pct + "%", 10, Ui.MUTED, Ui.MONO);
+        p.setPadding(0, dp(4), 0, 0);
+        box.addView(p);
+        return box;
+    }
+
+    private void showDownloadMenu(final DownloadManager dm, final long id, final String name,
+                                  final int st, final long done, final long total) {
+        LinearLayout card = openOverlay("传输管理");
+        if (card == null) return;
+        TextView head = Ui.tv(this, name == null ? "文件" : name, 14, Ui.TEXT, Ui.BOLD);
+        head.setPadding(0, dp(10), 0, 0);
+        card.addView(head);
+        TextView info = Ui.tv(this, "状态：" + dlStateName(st)
+                + "\n大小：" + fmtSize(total)
+                + "\n路径：" + dlMeta(id).path, 11.5f, Ui.DIM, Ui.MONO);
+        info.setPadding(0, dp(8), 0, 0);
+        card.addView(info);
+        card.addView(drawerItem(IconView.LINK, "打开", "打开文件", () -> {
+            hideOverlay();
+            openDownloaded(dm, id, st);
+        }, false));
+        card.addView(drawerItem(IconView.SHARE, "分享", "分享给别的应用", () -> {
+            hideOverlay();
+            shareDownloaded(dm, id, name);
+        }, false));
+        card.addView(drawerItem(IconView.TRASH, "删除本地文件", "删掉已经下好的文件", () -> {
+            hideOverlay();
+            removeDownload(dm, id);
+        }, false));
+        addActions(card, "关闭", null, null);
+    }
+
+    private String dlStateName(int st) {
+        if (st == DownloadManager.STATUS_SUCCESSFUL) return "已完成";
+        if (st == DownloadManager.STATUS_FAILED) return "失败";
+        if (st == DownloadManager.STATUS_PAUSED) return "等待中";
+        return "进行中";
+    }
+
+    private void showUploadMenu(final UploadTask t) {
+        LinearLayout card = openOverlay("传输管理");
+        if (card == null) return;
+        TextView head = Ui.tv(this, t.name == null ? "文件" : t.name, 14, Ui.TEXT, Ui.BOLD);
+        head.setPadding(0, dp(10), 0, 0);
+        card.addView(head);
+        TextView info = Ui.tv(this, "状态：" + ("done".equals(t.state) ? "已完成"
+                        : "failed".equals(t.state) ? "失败" : "进行中")
+                + "\n大小：" + fmtSize(t.total)
+                + "\n去向：/" + (t.dir == null ? "" : t.dir), 11.5f, Ui.DIM, Ui.MONO);
+        info.setPadding(0, dp(8), 0, 0);
+        card.addView(info);
+        card.addView(drawerItem(IconView.TRASH, "删除记录", "只删这条记录，文件不动", () -> {
+            hideOverlay();
+            removeUpload(t.id);
+        }, false));
+        addActions(card, "关闭", null, null);
+    }
+
+    private void shareDownloaded(DownloadManager dm, long id, String name) {
+        try {
+            Uri u = dm.getUriForDownloadedFile(id);
+            if (u == null) {
+                Toast.makeText(this, "文件已被移动或删除", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType(dm.getMimeTypeForDownloadedFile(id));
+            i.putExtra(Intent.EXTRA_STREAM, u);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, name == null ? "分享" : name));
+        } catch (Exception e) {
+            Toast.makeText(this, "分享失败", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void removeDownload(DownloadManager dm, long id) {
+        try {
+            dm.remove(id);
+            clearDlMeta(id);
+            renderTransfers();
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------------- 上传任务持久化 ----------------
+
+    private void loadUploads() {
+        uploadTasks.clear();
+        String raw = prefs().getString("uploads", "");
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                UploadTask t = UploadTask.fromJson(arr.optJSONObject(i).toString());
+                // 重启后还标着 running 的，说明上次没传完 → 标成中断
+                if ("running".equals(t.state)) {
+                    t.state = "failed";
+                    t.error = "上次上传被中断";
+                }
+                uploadTasks.add(t);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveUploads() {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            for (UploadTask t : uploadTasks) {
+                arr.put(new org.json.JSONObject(t.toJson()));
+            }
+            prefs().edit().putString("uploads", arr.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private UploadTask findUpload(String id) {
+        for (UploadTask t : uploadTasks) {
+            if (t.id.equals(id)) return t;
+        }
+        return null;
+    }
+
+    private void removeUpload(String id) {
+        for (int i = 0; i < uploadTasks.size(); i++) {
+            if (uploadTasks.get(i).id.equals(id)) {
+                uploadTasks.remove(i);
+                break;
+            }
+        }
+        saveUploads();
+        renderTransfers();
+    }
+
+    // ---------------- 下载元数据 ----------------
+
+    private static class DlMeta {
+        String path = "—";
+        String host = "";
+    }
+
+    private DlMeta dlMeta(long id) {
+        DlMeta m = new DlMeta();
+        String raw = prefs().getString("dlmeta_" + id, "");
+        if (raw == null || raw.isEmpty()) return m;
+        int i = raw.indexOf('|');
+        if (i > 0) {
+            m.path = raw.substring(0, i);
+            m.host = raw.substring(i + 1);
+        } else {
+            m.path = raw;
+        }
+        return m;
+    }
+
+    private void saveDlMeta(long id, String path, String host) {
+        prefs().edit().putString("dlmeta_" + id, (path == null ? "" : path) + "|" + (host == null ? "" : host)).apply();
+    }
+
+    private void clearDlMeta(long id) {
+        prefs().edit().remove("dlmeta_" + id).apply();
+    }
+
+    private static String escJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+    }
+
+    private static String jsonStr(String json, String key) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(json);
+            return o.optString(key, "");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static long jsonNum(String json, String key) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(json);
+            return o.optLong(key, 0);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void renderDownloads() {
+        renderTransfers();
+    }
     private void showDownloads() {
-        LinearLayout card = openOverlay("下载管理");
+        LinearLayout card = openOverlay("传输管理");
         if (card == null) return;
         final DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
         int count = 0;
@@ -2974,6 +4432,53 @@ public class MainActivity extends Activity {
                 int k = t.lastIndexOf('/');
                 if (k >= 0) t = t.substring(k + 1);
                 filePathTitle.setText(t);
+            });
+        }
+        // 上传任务：网页侧开始/进度/结束都会回调过来
+        @JavascriptInterface
+        public void uploadStarted(final String id, final String name, final String dir, final long total) {
+            runOnUiThread(() -> {
+                loadUploads();
+                UploadTask t = findUpload(id);
+                if (t == null) {
+                    t = new UploadTask();
+                    t.id = id == null ? "" : id;
+                    uploadTasks.add(t);
+                }
+                t.name = name == null ? "" : name;
+                t.dir = dir == null ? "" : dir;
+                t.total = total;
+                t.sent = 0;
+                t.state = "running";
+                t.error = "";
+                t.at = System.currentTimeMillis();
+                saveUploads();
+                if (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE) renderTransfers();
+            });
+        }
+        @JavascriptInterface
+        public void uploadProgress(final String id, final long sent, final long total) {
+            runOnUiThread(() -> {
+                loadUploads();
+                UploadTask t = findUpload(id);
+                if (t == null) return;
+                t.sent = sent;
+                if (total > 0) t.total = total;
+                saveUploads();
+                if (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE) renderTransfers();
+            });
+        }
+        @JavascriptInterface
+        public void uploadFinished(final String id, final boolean ok, final String error) {
+            runOnUiThread(() -> {
+                loadUploads();
+                UploadTask t = findUpload(id);
+                if (t == null) return;
+                t.state = ok ? "done" : "failed";
+                t.error = ok ? "" : (error == null ? "" : error);
+                if (ok) t.sent = t.total;
+                saveUploads();
+                if (downloadsPage != null && downloadsPage.getVisibility() == View.VISIBLE) renderTransfers();
             });
         }
     }
@@ -3116,7 +4621,10 @@ public class MainActivity extends Activity {
             sb.append(n.url).append('\t').append(n.local ? 1 : 0).append('\t')
                     .append(n.device == null ? "" : n.device).append('\t')
                     .append(n.name == null ? "" : n.name).append('\t')
-                    .append(n.engine == null ? "" : n.engine).append('\n');
+                    .append(n.engine == null ? "" : n.engine).append('\t')
+                    .append(n.version == null ? "" : n.version).append('\t')
+                    .append((n.remark == null ? "" : n.remark).replace('\t', ' ').replace('\n', ' ')).append('\t')
+                    .append(n.bound ? 1 : 0).append('\n');
         }
         prefs().edit().putString("node_list", sb.toString()).apply();
     }
@@ -3135,6 +4643,9 @@ public class MainActivity extends Activity {
             n.device = p.length > 2 ? p[2] : "";
             n.name = p.length > 3 ? p[3] : "";
             n.engine = p.length > 4 ? p[4] : "";
+            n.version = p.length > 5 ? p[5] : "";
+            n.remark = p.length > 6 ? p[6] : "";
+            n.bound = p.length > 7 && "1".equals(p[7]);
             if (n.local) {
                 boolean twin = false;
                 for (Node x : nodes) {
@@ -3277,6 +4788,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try {
+            stopMdnsDiscovery();
+            if (cm != null && netCb != null) cm.unregisterNetworkCallback(netCb);
+        } catch (Exception ignored) {
+        }
+        CloudServer.setAppLog(null);
         if (web != null) {
             try {
                 web.destroy();

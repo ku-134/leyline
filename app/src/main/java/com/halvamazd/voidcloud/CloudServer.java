@@ -2,6 +2,7 @@ package com.halvamazd.voidcloud;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Build;
@@ -25,17 +26,26 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -54,6 +64,9 @@ public class CloudServer {
     private static final String PROBE_VALUE = "nahida";
     private static final long SESSION_TTL = 7L * 24 * 3600 * 1000;
     private static final long DL_TTL = 6L * 3600 * 1000;
+    // 读请求头的超时：短请求 10s 足够；上传慢，由上传池单独放宽到 60s。
+    private static final int HEAD_TIMEOUT = 10000;
+    private static final int UPLOAD_TIMEOUT = 60000;
 
     public interface Log {
         void onLog(String msg);
@@ -68,9 +81,72 @@ public class CloudServer {
         String m = Build.MODEL == null ? "地脉设备" : Build.MODEL;
         return m.replace("\"", "");
     }
-    private final ExecutorService pool = Executors.newFixedThreadPool(8);
+    // 线程池分工：控制面 / 数据流 / 上传面各走各的，
+    // 免得一个大文件的上传或下载把握手、列表这些短请求堵死。
+    private static final int CTRL_THREADS = 4;
+    private static final int STREAM_THREADS = 4;
+    private static final int UPLOAD_THREADS = 2;
+
+    private final ExecutorService controlPool = namedPool("leyline-ctrl", CTRL_THREADS);
+    private final ExecutorService streamPool = namedPool("leyline-stream", STREAM_THREADS);
+    private final ExecutorService uploadPool = namedPool("leyline-upload", UPLOAD_THREADS);
     private final Map<String, Long> challenges = new ConcurrentHashMap<>();
     private final Map<String, String> htmlCache = new HashMap<>();
+
+    // ---------------- 会话注册表 / 审计 / 广播 ----------------
+
+    /** 一个在线会话：sid 由 token 派生，连接句柄挂在 sockets 上，踢人时能直接关。 */
+    public static class SessionInfo {
+        public String id = "";
+        public String dev = "";
+        public String ip = "";
+        public long created = 0;
+        public long lastSeen = 0;
+        public int ops = 0;
+        public String lastOp = "";
+        final Set<Socket> sockets = Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+    }
+
+    /** 一条服务操作记录：谁（sid）在哪个请求（req）里做了什么。 */
+    public static class AuditRow {
+        public long t;
+        public String sid = "";
+        public String req = "";
+        public String action = "";
+        public String target = "";
+        public String result = "";
+    }
+
+    private static class Ctx {
+        String sid = "";
+        String req = "";
+    }
+
+    private final Map<String, SessionInfo> sessions = new LinkedHashMap<>();
+    private final Set<String> revoked = new HashSet<>();
+    private final Set<Socket> allSockets = Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+    private final ArrayDeque<AuditRow> auditRing = new ArrayDeque<>();
+    private final ThreadLocal<Ctx> CTX = new ThreadLocal<>();
+    private static volatile Log appLog;
+    private final MdnsBeacon mdns;
+    private final UdpBeacon udp;
+    private final String appVersion;
+
+    private static ExecutorService namedPool(String name, int n) {
+        ThreadFactory tf = new ThreadFactory() {
+            private int seq = 0;
+
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, name + "-" + (++seq));
+                t.setDaemon(true);
+                return t;
+            }
+        };
+        // 有界队列 + 满了直接拒绝：宁可回 503，也不要把请求堆在内存里。
+        return new ThreadPoolExecutor(n, n, 30L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(n * 8), tf, new ThreadPoolExecutor.AbortPolicy());
+    }
 
     private volatile boolean running = false;
     private ServerSocket socket;
@@ -86,6 +162,37 @@ public class CloudServer {
         if (!cache.exists()) cache.mkdirs();
         secret = loadSecret();
         deviceId = loadDevice();
+        appVersion = readVersion();
+        mdns = new MdnsBeacon(ctx, this::log);
+        udp = new UdpBeacon(this::log);
+        try {
+            Set<String> rv = ctx.getSharedPreferences("leyline", Context.MODE_PRIVATE)
+                    .getStringSet("revoked_sessions", null);
+            if (rv != null) revoked.addAll(rv);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** App 侧（日志页）的后台日志入口，服务端线程里的事也写进同一份日志。 */
+    public static void setAppLog(Log l) {
+        appLog = l;
+    }
+
+    private String readVersion() {
+        try {
+            PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            return pi.versionName == null ? "?" : pi.versionName;
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    public String getDeviceId() {
+        return deviceId;
+    }
+
+    public String getVersion() {
+        return appVersion;
     }
 
     private String loadDevice() {
@@ -116,6 +223,13 @@ public class CloudServer {
 
     private void log(String m) {
         if (logger != null) logger.onLog(m);
+        Log sink = appLog;
+        if (sink != null) {
+            try {
+                sink.onLog(m);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     public boolean isRunning() {
@@ -156,7 +270,15 @@ public class CloudServer {
             while (running) {
                 try {
                     Socket s = socket.accept();
-                    pool.execute(new Conn(s));
+                    // 先由控制面接住，读完请求头再分流到对应池。
+                    try {
+                        controlPool.execute(new Conn(s));
+                    } catch (RejectedExecutionException e) {
+                        try {
+                            s.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
                 } catch (IOException e) {
                     if (!running) break;
                 } catch (Exception ignored) {
@@ -165,12 +287,32 @@ public class CloudServer {
         }, "leyline-http");
         t.setDaemon(true);
         t.start();
-        log("服务端已启动：" + port + " · 根目录 " + root.getAbsolutePath());
+        restartBeacons();
+        log("服务端已启动：" + port + " · 根目录 " + root.getAbsolutePath()
+                + " · 线程 ctrl" + CTRL_THREADS + " / stream" + STREAM_THREADS + " / upload" + UPLOAD_THREADS
+                + " · device " + shortId(deviceId) + " · v" + appVersion);
         return port;
+    }
+
+    private void restartBeacons() {
+        mdns.start(deviceId, appVersion, port);
+        udp.start(deviceId, appVersion, port);
+    }
+
+    /** 网络换了：用同一个 device_id 重新广播，让客户端按身份而不是 IP 找回我们。 */
+    public synchronized void onNetworkChanged() {
+        if (!running) return;
+        log("网络变化 · 以同一个 device_id 重新广播 · " + shortId(deviceId));
+        restartBeacons();
     }
 
     public synchronized void stop() {
         running = false;
+        try {
+            mdns.stop();
+            udp.stop();
+        } catch (Exception ignored) {
+        }
         try {
             if (socket != null) socket.close();
         } catch (Exception ignored) {
@@ -178,6 +320,171 @@ public class CloudServer {
         socket = null;
         startedAt = 0;
         log("服务端已停止");
+    }
+
+    // ---------------- 会话 / 审计 ----------------
+
+    private static String shortId(String id) {
+        if (id == null || id.isEmpty()) return "--";
+        return id.length() <= 8 ? id : id.substring(0, 8);
+    }
+
+    private String sidOf(String tok) {
+        return sha1("sid|" + tok).substring(0, 8);
+    }
+
+    private synchronized SessionInfo touchSession(String tok, Socket sock, String dev) {
+        String id = sidOf(tok);
+        SessionInfo si = sessions.get(id);
+        if (si == null) {
+            si = new SessionInfo();
+            si.id = id;
+            si.created = System.currentTimeMillis();
+            si.dev = dev == null ? "" : dev;
+            sessions.put(id, si);
+            log("会话 " + id + " 上线 · " + (si.dev.isEmpty() ? "未知设备" : shortId(si.dev)));
+        } else if (dev != null && !dev.isEmpty() && !dev.equals(si.dev)) {
+            si.dev = dev;
+        }
+        si.lastSeen = System.currentTimeMillis();
+        if (sock != null) {
+            try {
+                if (sock.getInetAddress() != null) si.ip = sock.getInetAddress().getHostAddress();
+                si.sockets.add(sock);
+            } catch (Exception ignored) {
+            }
+        }
+        return si;
+    }
+
+    private void dropSocket(Socket s) {
+        synchronized (this) {
+            for (SessionInfo si : sessions.values()) si.sockets.remove(s);
+        }
+    }
+
+    public synchronized List<SessionInfo> sessionList() {
+        List<SessionInfo> list = new ArrayList<>(sessions.values());
+        Collections.sort(list, new Comparator<SessionInfo>() {
+            @Override
+            public int compare(SessionInfo a, SessionInfo b) {
+                return Long.compare(b.lastSeen, a.lastSeen);
+            }
+        });
+        return list;
+    }
+
+    public synchronized boolean kickSession(String id) {
+        if (id == null || id.isEmpty()) return false;
+        SessionInfo si = sessions.remove(id);
+        if (si == null) return false;
+        revoked.add(id);
+        persistRevoked();
+        for (Socket s : si.sockets) {
+            try {
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
+        log("会话 " + id + " 已被踢下线 · 连接 " + si.sockets.size() + " 个已关闭");
+        return true;
+    }
+
+    /** 网络没了：把所有会话踢掉，并把还挂着的连接全部关掉。 */
+    public synchronized int kickAllSessions(String reason) {
+        int n = sessions.size();
+        for (SessionInfo si : sessions.values()) {
+            revoked.add(si.id);
+            for (Socket s : si.sockets) {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        sessions.clear();
+        persistRevoked();
+        int closed = 0;
+        for (Socket s : new ArrayList<>(allSockets)) {
+            try {
+                s.close();
+                closed++;
+            } catch (Exception ignored) {
+            }
+        }
+        log("已踢掉全部会话 " + n + " 个 · " + reason + " · 关闭连接 " + closed + " 个");
+        return n;
+    }
+
+    private void persistRevoked() {
+        try {
+            while (revoked.size() > 300) {
+                Iterator<String> it = revoked.iterator();
+                if (it.hasNext()) it.remove();
+                else break;
+            }
+            ctx.getSharedPreferences("leyline", Context.MODE_PRIVATE)
+                    .edit().putStringSet("revoked_sessions", new HashSet<>(revoked)).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private Ctx ctx() {
+        Ctx c = CTX.get();
+        if (c == null) {
+            c = new Ctx();
+            CTX.set(c);
+        }
+        return c;
+    }
+
+    /** 操作上下文里的身份标签，如 "sid a1b2c3d4 · req 9f2a"。 */
+    private String tag() {
+        Ctx c = CTX.get();
+        if (c == null) return "";
+        StringBuilder sb = new StringBuilder();
+        if (!c.sid.isEmpty()) sb.append("sid ").append(c.sid);
+        if (!c.req.isEmpty()) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("req ").append(c.req);
+        }
+        return sb.toString();
+    }
+
+    private void record(String action, String target, String result) {
+        Ctx c = CTX.get();
+        AuditRow a = new AuditRow();
+        a.t = System.currentTimeMillis();
+        a.sid = c == null ? "" : c.sid;
+        a.req = c == null ? "" : c.req;
+        a.action = action == null ? "" : action;
+        a.target = target == null ? "" : target;
+        a.result = result == null ? "" : result;
+        synchronized (auditRing) {
+            auditRing.addLast(a);
+            while (auditRing.size() > 200) auditRing.removeFirst();
+        }
+        SessionInfo si = null;
+        if (!a.sid.isEmpty()) {
+            synchronized (this) {
+                si = sessions.get(a.sid);
+            }
+        }
+        if (si != null) {
+            si.ops++;
+            si.lastOp = a.action + (a.target.isEmpty() ? "" : " " + a.target);
+        }
+        String t = tag();
+        log("操作 " + a.action + (a.target.isEmpty() ? "" : " " + a.target)
+                + (a.result.isEmpty() ? "" : " · " + a.result) + (t.isEmpty() ? "" : " · " + t));
+    }
+
+    public synchronized List<AuditRow> auditList() {
+        List<AuditRow> list = new ArrayList<>();
+        synchronized (auditRing) {
+            for (AuditRow a : auditRing) list.add(a);
+        }
+        return list;
     }
 
     // ---------------- 请求处理 ----------------
@@ -191,8 +498,10 @@ public class CloudServer {
 
         @Override
         public void run() {
+            boolean handedOff = false;
             try {
-                s.setSoTimeout(20000);
+                allSockets.add(s);
+                s.setSoTimeout(HEAD_TIMEOUT);
                 InputStream in = new BufferedInputStream(s.getInputStream());
                 String line = readLine(in);
                 if (line == null) return;
@@ -216,10 +525,50 @@ public class CloudServer {
                 }
                 Map<String, String> q = parseQuery(query);
                 OutputStream out = new BufferedOutputStream(s.getOutputStream());
-                handle(method, path, q, heads, in, out);
+
+                // 按路由把活儿丢给对应的池：长任务不占控制面。
+                ExecutorService tp = poolFor(method, path);
+                if (tp != controlPool) {
+                    // 换线程读 body，socket 超时也要跟着换。
+                    s.setSoTimeout(isUpload(method, path) ? UPLOAD_TIMEOUT : HEAD_TIMEOUT);
+                    final String fMethod = method;
+                    final String fPath = path;
+                    final Map<String, String> fQ = q;
+                    final Map<String, String> fHeads = heads;
+                    final InputStream fIn = in;
+                    final OutputStream fOut = out;
+                    try {
+                        tp.execute(() -> serveConn(fMethod, fPath, fQ, fHeads, fIn, fOut));
+                        handedOff = true;
+                    } catch (RejectedExecutionException e) {
+                        json(out, 503, "{\"error\":\"服务繁忙，请稍后再试\"}");
+                        out.flush();
+                    }
+                    return;
+                }
+                serveConn(method, path, q, heads, in, out);
+            } catch (Exception ignored) {
+            } finally {
+                if (!handedOff) {
+                    allSockets.remove(s);
+                    try {
+                        s.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
+        private void serveConn(String method, String path, Map<String, String> q,
+                               Map<String, String> heads, InputStream in, OutputStream out) {
+            try {
+                handle(method, path, q, heads, in, out, s);
                 out.flush();
             } catch (Exception ignored) {
             } finally {
+                allSockets.remove(s);
+                dropSocket(s);
+                CTX.remove();
                 try {
                     s.close();
                 } catch (Exception ignored) {
@@ -228,8 +577,28 @@ public class CloudServer {
         }
     }
 
+    private static boolean isUpload(String method, String path) {
+        return path.equals("/api/upload") && method.equals("PUT");
+    }
+
+    /** 决定这次请求该由哪个线程池处理。 */
+    private ExecutorService poolFor(String method, String path) {
+        if (isUpload(method, path)) return uploadPool;
+        if (path.startsWith("/dl/") || path.startsWith("/dlz/") || path.equals("/raw")
+                || path.equals("/thumb") || path.equals("/api/dlzip")) {
+            return streamPool;
+        }
+        return controlPool;
+    }
+
     private void handle(String method, String path, Map<String, String> q,
-                        Map<String, String> h, InputStream in, OutputStream out) throws IOException {
+                        Map<String, String> h, InputStream in, OutputStream out, Socket sock) throws IOException {
+
+        Ctx c0 = new Ctx();
+        c0.req = randomHex(2);
+        String qs = q.get("s");
+        if (qs != null && qs.matches("[0-9a-f]{4,16}")) c0.sid = qs; // 下载直链带来的会话线索
+        CTX.set(c0);
 
         boolean cachedPage = path.equals("/") || path.equals("/index.html");
 
@@ -239,8 +608,9 @@ public class CloudServer {
                 json(out, 404, "{\"error\":\"not found\"}");
                 return;
             }
-            json(out, 200, "{\"app\":\"voidcloud\",\"name\":\"" + deviceName() + "\",\"api\":2,\"device\":\""
-                    + deviceId + "\"}");
+            json(out, 200, "{\"app\":\"voidcloud\",\"name\":\"" + deviceName()
+                    + "\",\"api\":2,\"engine\":\"java\",\"version\":\"" + appVersion
+                    + "\",\"device\":\"" + deviceId + "\"}");
             return;
         }
         if (path.equals("/api/handshake")) {
@@ -267,10 +637,13 @@ public class CloudServer {
                 return;
             }
             String tok = sessionToken();
+            String cdev = field(body, "device");
+            SessionInfo nsi = touchSession(tok, sock, cdev);
+            ctx().sid = nsi.id;
             String head = "Set-Cookie: vc=" + tok + "; Path=/; Max-Age=" + (SESSION_TTL / 1000)
                     + "; HttpOnly; SameSite=Lax\r\n";
             json(out, 200, "{\"ok\":true,\"session\":\"" + tok + "\"}", head);
-            log("客户端已通过口令验证");
+            record("登录", "口令认证", "通过");
             return;
         }
 
@@ -279,6 +652,10 @@ public class CloudServer {
         if (needAuth && sess == null) {
             deny(out);
             return;
+        }
+        if (sess != null) {
+            SessionInfo si = touchSession(sess, sock, null);
+            ctx().sid = si.id;
         }
 
         if (cachedPage) {
@@ -296,7 +673,54 @@ public class CloudServer {
             boolean readable = root.listFiles() != null;
             json(out, 200, "{\"root\":\"" + esc(root.getAbsolutePath()) + "\",\"port\":" + port
                     + ",\"uptime\":" + getUptime() + ",\"engine\":\"java\",\"files\":" + readable
-                    + ",\"device\":\"" + deviceId + "\"}");
+                    + ",\"device\":\"" + deviceId + "\",\"version\":\"" + appVersion + "\"}");
+            return;
+        }
+
+        if (path.equals("/api/sessions")) {
+            List<SessionInfo> sl = sessionList();
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < sl.size(); i++) {
+                SessionInfo si = sl.get(i);
+                if (i > 0) sb.append(',');
+                sb.append("{\"id\":\"").append(esc(si.id))
+                        .append("\",\"dev\":\"").append(esc(si.dev))
+                        .append("\",\"ip\":\"").append(esc(si.ip))
+                        .append("\",\"created\":").append(si.created / 1000)
+                        .append(",\"last\":").append(si.lastSeen / 1000)
+                        .append(",\"ops\":").append(si.ops)
+                        .append(",\"lastOp\":\"").append(esc(si.lastOp)).append("\"}");
+            }
+            sb.append(']');
+            json(out, 200, sb.toString());
+            return;
+        }
+
+        if (path.equals("/api/kick") && method.equals("POST")) {
+            String body = new String(readBody(in, h), StandardCharsets.UTF_8);
+            String id = field(body, "id");
+            boolean ok = kickSession(id);
+            json(out, ok ? 200 : 404, ok ? "{\"ok\":true}" : "{\"error\":\"会话不在线\"}");
+            record("踢下线", "会话 " + (id == null ? "?" : id), ok ? "已作废" : "不在线");
+            return;
+        }
+
+        if (path.equals("/api/audit")) {
+            List<AuditRow> al = auditList();
+            int from = Math.max(0, al.size() - 60);
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = from; i < al.size(); i++) {
+                AuditRow a = al.get(i);
+                if (i > from) sb.append(',');
+                sb.append("{\"t\":").append(a.t / 1000)
+                        .append(",\"sid\":\"").append(esc(a.sid))
+                        .append("\",\"req\":\"").append(esc(a.req))
+                        .append("\",\"action\":\"").append(esc(a.action))
+                        .append("\",\"target\":\"").append(esc(a.target))
+                        .append("\",\"result\":\"").append(esc(a.result)).append("\"}");
+            }
+            sb.append(']');
+            json(out, 200, sb.toString());
             return;
         }
 
@@ -400,8 +824,11 @@ public class CloudServer {
             long exp = System.currentTimeMillis() + DL_TTL;
             String tok = exp + "." + sign("dl|" + rel + "|" + (inline ? 1 : 0) + "|" + exp);
             String url = "/dl/" + tok + "/" + enc(f.getName()) + "?p=" + enc(rel) + (inline ? "&i=1" : "");
+            Ctx dc = ctx();
+            if (!dc.sid.isEmpty()) url += "&s=" + dc.sid;
             json(out, 200, "{\"ok\":true,\"url\":\"" + esc(url) + "\",\"name\":\"" + esc(f.getName())
                     + "\",\"size\":" + f.length() + ",\"exp\":" + (exp / 1000) + "}");
+            record("下载票据", rel, f.getName());
             return;
         }
 
@@ -422,6 +849,7 @@ public class CloudServer {
                 json(out, 404, "{\"error\":\"文件不存在\"}");
                 return;
             }
+            record("下载", rel, fmtSize(f.length()));
             sendFile(out, f, inline, h.get("range"), method.equals("HEAD"));
             return;
         }
@@ -525,6 +953,7 @@ public class CloudServer {
             }
             json(out, 200, "{\"ok\":true,\"name\":\"" + esc(target.getName())
                     + "\",\"size\":" + target.length() + "}");
+            record("上传", (rel == null ? "" : rel) + "/" + target.getName(), fmtSize(target.length()));
             return;
         }
 
@@ -536,7 +965,10 @@ public class CloudServer {
                 return;
             }
             File nd = new File(d, name);
-            json(out, nd.mkdirs() || nd.isDirectory() ? 200 : 500,
+            boolean mdok = nd.mkdirs() || nd.isDirectory();
+            record("新建文件夹", (q.get("path") == null ? "" : q.get("path")) + "/" + name,
+                    mdok ? "完成" : "失败");
+            json(out, mdok ? 200 : 500,
                     nd.isDirectory() ? "{\"ok\":true}" : "{\"error\":\"建不了\"}");
             return;
         }
@@ -563,6 +995,7 @@ public class CloudServer {
             String url = "/dlz/" + exp + "." + sig + "/" + enc(dl) + "?t=" + name;
             json(out, 200, "{\"ok\":true,\"url\":\"" + esc(url) + "\",\"count\":" + paths.size()
                     + ",\"size\":" + zf.length() + "}");
+            record("打包下载", paths.size() + " 项", fmtSize(zf.length()));
             return;
         }
 
@@ -591,6 +1024,7 @@ public class CloudServer {
             try (FileOutputStream fo = new FileOutputStream(p)) {
                 fo.write(body);
             }
+            record("写入", rel, body.length + "B");
             json(out, 200, "{\"ok\":true,\"size\":" + body.length + "}");
             return;
         }
@@ -606,6 +1040,7 @@ public class CloudServer {
                 return;
             }
             boolean ok = f.createNewFile();
+            record("新建文件", rel + "/" + name, ok ? "完成" : "失败");
             json(out, ok ? 200 : 500, ok ? "{\"ok\":true,\"name\":\"" + esc(name) + "\"}"
                     : "{\"error\":\"建不了\"}");
             return;
@@ -621,6 +1056,7 @@ public class CloudServer {
             }
             File np = new File(p.getParentFile(), name);
             boolean ok = p.renameTo(np);
+            record("重命名", rel + " → " + name, ok ? "完成" : "失败");
             json(out, ok ? 200 : 500, ok ? "{\"ok\":true,\"name\":\"" + esc(name) + "\"}"
                     : "{\"error\":\"改不了\"}");
             return;
@@ -631,6 +1067,7 @@ public class CloudServer {
                 return;
             }
             boolean ok = deleteRec(p);
+            record("删除", rel, ok ? "完成" : "失败");
             json(out, ok ? 200 : 500, ok ? "{\"ok\":true}" : "{\"error\":\"删不掉\"}");
             return;
         }
@@ -661,6 +1098,8 @@ public class CloudServer {
             boolean ok;
             if (action.equals("copy")) ok = copyRec(src, target);
             else ok = src.renameTo(target);
+            record(action.equals("copy") ? "复制" : "移动", src.getName() + " → " + dst.getName(),
+                    ok ? "完成" : "失败");
             json(out, ok ? 200 : 500, ok ? "{\"ok\":true,\"name\":\"" + esc(target.getName()) + "\"}"
                     : "{\"error\":\"操作失败\"}");
             return;
@@ -1026,27 +1465,44 @@ public class CloudServer {
         if (ck != null) {
             for (String part : ck.split(";")) {
                 String t = part.trim();
-                if (t.startsWith("vc=") && sessionOk(t.substring(3))) return t.substring(3);
+                if (t.startsWith("vc=")) {
+                    String tk = t.substring(3);
+                    if (sessionOk(tk)) return tk;
+                    if (revoked.contains(sidOf(tk))) log("拒绝：会话 " + sidOf(tk) + " 已被踢下线");
+                }
             }
         }
         String x = h.get("x-voidcloud-session");
-        if (x != null && sessionOk(x)) return x;
+        if (x != null) {
+            if (sessionOk(x)) return x;
+            if (revoked.contains(sidOf(x))) log("拒绝：会话 " + sidOf(x) + " 已被踢下线");
+        }
         return null;
     }
 
     private String sessionToken() {
         long exp = System.currentTimeMillis() + SESSION_TTL;
-        return exp + "." + sign("sess|" + exp);
+        String nonce = randomHex(4);
+        return exp + "." + nonce + "." + sign("sess|" + exp + "|" + nonce);
     }
 
     private boolean sessionOk(String tok) {
         if (tok == null) return false;
+        if (revoked.contains(sidOf(tok))) return false;
         int dot = tok.indexOf('.');
         if (dot <= 0) return false;
         try {
             long exp = Long.parseLong(tok.substring(0, dot));
             if (exp < System.currentTimeMillis()) return false;
-            return eq(sign("sess|" + exp), tok.substring(dot + 1));
+            String rest = tok.substring(dot + 1);
+            int dot2 = rest.indexOf('.');
+            if (dot2 > 0) {
+                // 新格式：exp.nonce.sign —— 每个会话一个独立 id
+                String nonce = rest.substring(0, dot2);
+                return eq(sign("sess|" + exp + "|" + nonce), rest.substring(dot2 + 1));
+            }
+            // 旧格式：exp.sign（升级前发出去的 cookie 继续认）
+            return eq(sign("sess|" + exp), rest);
         } catch (Exception e) {
             return false;
         }
@@ -1186,6 +1642,14 @@ public class CloudServer {
             out.write(buf, 0, n);
             left -= n;
         }
+    }
+
+    private static String fmtSize(long b) {
+        if (b < 0) return "—";
+        if (b < 1024) return b + "B";
+        if (b < 1024 * 1024) return (b / 1024) + "KB";
+        if (b < 1024L * 1024 * 1024) return (b / 1024 / 1024) + "MB";
+        return String.format(Locale.US, "%.1fGB", b / 1024.0 / 1024 / 1024);
     }
 
     private static long parseLong(String s, long def) {

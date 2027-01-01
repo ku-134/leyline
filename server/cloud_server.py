@@ -446,18 +446,30 @@ def page_html():
 PROBE_HEADER = 'X-VoidCloud-Probe'
 PROBE_VALUE = 'nahida'
 PASS_PHRASE = os.environ.get('CLOUD_PASS', '世界树')
-DEVICE_NAME = os.environ.get('CLOUD_NAME', '地脉直连')
+def _shared_name():
+    for f in ('/storage/emulated/0/Android/data/com.halvamazd.voidcloud/files/leyline_name', '/sdcard/.leyline_name'):
+        try:
+            v = open(f).read().strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    return '地脉直连'
+
+DEVICE_NAME = os.environ.get('CLOUD_NAME') or _shared_name()
 DEVICE_FILE = os.path.join(os.path.expanduser('~'), '.leyline_device')
+SHARED_DEVICE = '/storage/emulated/0/Android/data/com.halvamazd.voidcloud/files/leyline_device'
 def device_id():
     env = os.environ.get('CLOUD_DEVICE')
     if env:
         return env.strip()
-    try:
-        v = open(DEVICE_FILE).read().strip()
-        if v:
-            return v
-    except OSError:
-        pass
+    for f in (SHARED_DEVICE, DEVICE_FILE):
+        try:
+            v = open(f).read().strip()
+            if v:
+                return v
+        except OSError:
+            pass
     v = uuid.uuid4().hex[:16]
     try:
         open(DEVICE_FILE, 'w').write(v)
